@@ -15,6 +15,24 @@ def _get(url: str) -> dict:
         return json.loads(answer.read(5_000_000))
 
 
+def post(base: str, path: str, body: dict) -> dict:
+    """Raises Refused with the sensor's own reason when it says no."""
+    request = urllib.request.Request(base.rstrip("/") + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as answer:
+            return json.loads(answer.read(5_000_000))
+    except urllib.error.HTTPError as error:
+        try:
+            reason = str(json.loads(error.read(10_000))["error"])
+        except (KeyError, TypeError, ValueError):
+            raise error from None
+        raise Refused(f"the sensor answered {error.code}: {reason}") from None
+
+
+def check_advert(base: str, get=_get, now: int | None = None, withdrawals: list[dict] = ()) -> dict:
+    return documents.check_advert(get(f"{base.rstrip('/')}/v3/advert"), int(now or time.time()), withdrawals)
+
+
 def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[dict] = ()) -> dict:
     """Asks the sensor at `base` (http://[address]:port) for its advert and a sample and tests both.
 
@@ -22,7 +40,7 @@ def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[
     receipt), that the sensor measures correctly, and where it stands.
     """
     base = base.rstrip("/")
-    advert = documents.check_advert(get(f"{base}/v3/advert"), int(now or time.time()), withdrawals)
+    advert = check_advert(base, get, now, withdrawals)
     host = urllib.parse.urlsplit(base).hostname
     try:
         direct = ipaddress.ip_address(host) == ipaddress.ip_address(advert["address"])

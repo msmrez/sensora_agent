@@ -12,6 +12,22 @@ It needs Python 3.10 or newer and one package, `cryptography`.
 - **One proof an hour, if you want it.** With a Timestamped key set, the hour's fingerprint is recorded on the BSV blockchain. The fingerprint is all that leaves the sensor. Without the key nothing is sent.
 - **Buyers check before paying.** `check` tests the advert, the owner, the address and a free sample. It answers in JSON, so a program or an AI agent can use it.
 
+- **It sells to people and programs in the same way.** A buyer asks for some hours, days or up to a month, gets a signed price, pays the owner directly from their own wallet, and collects the readings. No account, and no key of the owner on the sensor.
+
+## Buying
+
+```
+python -m sensora_core quote http://[ADDRESS]:8291 2027-01-30 2027-01-31 --most 500   # pays nothing; prints what to pay
+python -m sensora_core collect http://[ADDRESS]:8291 TRANSACTION_ID                   # after your wallet has paid
+```
+
+The payment is one ordinary BSV transaction with two outputs: the price to the address, and `OP_FALSE OP_RETURN` with the memo. This code never makes or sends a payment. The steps and the checks on both sides are in `selling.py`; the web addresses are in `server.py`.
+
+- A payment counts for one quote, and only the buyer who asked for the quote can collect.
+- The buyer's side refuses a quote that pays anyone but the owner, or goes over the buyer's limit, and checks that the delivery is exactly what was quoted.
+- A payment over 1,000 satoshis must be in a block before the sensor delivers.
+- Selling is off until the settings name `price_sats_per_reading`.
+
 ## Try it on one computer
 
 ```
@@ -34,7 +50,8 @@ A simulated source is marked as simulated in the sensor's signed advert.
 
 ## Not built yet
 
-- Selling: `/v3/readings` answers 501. The v2 agent still does the selling.
+- Refunds: a buyer who has paid relies on the sensor to deliver. Keep orders small with a sensor you don't know.
+- Selling has been tested with made-up transactions only.
 - The seller's withdrawals have no place to be published yet; the indexer will carry them.
 - An address holds for one network. After a network change the settings need the new prefix.
 

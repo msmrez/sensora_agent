@@ -5,9 +5,10 @@ import json
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
-from . import address, buyer, documents, proof, recorder, server, sources
+from . import address, buyer, documents, proof, recorder, selling, server, sources
 from .keys import Key, public_der
 from .store import Store
 
@@ -36,10 +37,14 @@ class Sensor:
         self.every, self.source = config["every_seconds"], _source(config["source"])
         self.store = Store(str(folder / "sensora_v3.db"))
         service = {"kind": self.source.kind, "every_seconds": self.every, "simulated": self.source.simulated}
+        price, seller = config.get("price_sats_per_reading"), None
+        if price is not None:
+            seller = selling.Seller(self.key, self.store, documents.check_owner(owner)["pay_to"], price)
+            service["price_sats_per_reading"] = price
         advert = documents.advert(self.key, owner, config["prefix"], modifier, config["port"], [service],
                                   int(time.time()), config.get("area"))
         documents.check_advert(advert, int(time.time()))
-        self.web = server.make_server(host or advert["address"], config["port"], advert, self.store)
+        self.web = server.make_server(host or advert["address"], config["port"], advert, self.store, seller)
         self.place = f"[{advert['address']}]:{config['port']}"
 
     def step(self, now: int) -> None:
@@ -81,6 +86,28 @@ def serve(configs: Path, data: Path) -> None:
     threading.Event().wait()
 
 
+def _when(text: str) -> int:
+    """2027-01-31 or 2027-01-31T14, in UTC."""
+    return int(datetime.strptime(text, "%Y-%m-%dT%H" if "T" in text else "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+
+
+def ask_quote(args) -> dict:
+    advert = buyer.check_advert(args.url)
+    if any(service.get("simulated") for service in advert["services"]) and not args.simulated:
+        raise documents.Refused("its readings are made up; add --simulated to buy them for a test")
+    key = Key.load_or_create(args.buyer_key)
+    wanted = selling.order(key, advert["sensor_key"], _when(args.start), _when(args.end))
+    quote = buyer.post(args.url, "/v3/quote", wanted)["quote"]
+    pay = selling.check_quote(quote, advert, wanted, args.most, int(time.time()))
+    Path(args.quote_file).write_text(json.dumps(quote, indent=2))
+    return pay
+
+
+def collect(args) -> list[dict]:
+    quote, key = json.loads(Path(args.quote_file).read_text()), Key.load_or_create(args.buyer_key)
+    return selling.collect_all(lambda path, body: buyer.post(args.url, path, body), quote, selling.claim(key, quote, args.txid))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="sensora_core")
     parser.add_argument("--folder", default="sensor", help="where the sensor keeps its key and data")
@@ -99,6 +126,18 @@ def main() -> None:
     several.add_argument("data")
     check = commands.add_parser("check", help="as a buyer: test a sensor and its free sample")
     check.add_argument("url", help="http://[address]:port")
+    ask = commands.add_parser("quote", help="as a buyer: ask the price of some hours or days. Pays nothing")
+    ask.add_argument("url")
+    ask.add_argument("start", help="2027-01-31 or 2027-01-31T14 (UTC)")
+    ask.add_argument("end")
+    ask.add_argument("--most", type=int, required=True, help="the most you would pay, in satoshis")
+    ask.add_argument("--simulated", action="store_true", help="accept made-up readings, for a test")
+    get = commands.add_parser("collect", help="as a buyer: get the readings after your own wallet has paid the quote")
+    get.add_argument("url")
+    get.add_argument("txid")
+    for command in (ask, get):
+        command.add_argument("--quote-file", default="quote.json")
+        command.add_argument("--buyer-key", default="buyer.key", help="made on first use; it holds no money")
     args = parser.parse_args()
 
     if args.command == "key":
@@ -115,11 +154,12 @@ def main() -> None:
         threading.Event().wait()
     elif args.command == "serve":
         serve(Path(args.configs), Path(args.data))
-    elif args.command == "check":
+    else:
+        act = {"check": lambda: buyer.check_sensor(args.url), "quote": lambda: ask_quote(args), "collect": lambda: collect(args)}
         try:
-            print(json.dumps(buyer.check_sensor(args.url), indent=2, ensure_ascii=False))
+            print(json.dumps(act[args.command](), indent=2, ensure_ascii=False))
         except documents.Refused as reason:
-            sys.exit(f"Do not buy: {reason}")
+            sys.exit(f"{'Not collected' if args.command == 'collect' else 'Do not buy'}: {reason}")
         except OSError as error:
             sys.exit(f"The sensor could not be reached: {error}")
 

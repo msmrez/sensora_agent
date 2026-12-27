@@ -104,3 +104,25 @@ def check_bundle(data: dict, sensor_key: str) -> tuple[list[dict], str]:
             raise Refused("a reading is from another hour")
         items.append(item)
     return items, fingerprint(data["hour"])
+
+
+def whole(hour: dict, rows: list[tuple[dict, str]]) -> dict:
+    """All readings of an hour. No paths are needed: the buyer works out the root itself."""
+    return {"hour": hour, "readings": [{"reading": item, "salt": salt} for item, salt in rows]}
+
+
+def check_whole(data: dict, sensor_key: str) -> tuple[list[dict], str]:
+    """As check_bundle, for `whole`: also proves that no reading of the hour was left out."""
+    body = _open(data.get("hour"), "hour", "sensor_key")
+    if body["sensor_key"] != sensor_key:
+        raise Refused("these readings were signed by another sensor")
+    try:
+        items = [entry["reading"] for entry in data["readings"]]
+        leaves = [leaf(entry["reading"], entry["salt"]) for entry in data["readings"]]
+        good = bool(leaves) and len(leaves) == body["count"] and root(leaves).hex() == body["root"] and all(
+            body["start"] <= item["time"] < body["start"] + HOUR for item in items)
+    except (KeyError, TypeError, ValueError):
+        good = False
+    if not good:
+        raise Refused("an hour's readings do not match what the sensor signed")
+    return items, fingerprint(data["hour"])
