@@ -48,11 +48,13 @@ A real sensor that answers with JSON on the local network goes in the settings l
 
 A simulated source is marked as simulated in the sensor's signed advert.
 
+To be found by buyers, name the indexers in the settings, for example `"indexers": ["https://index.example"]`. The sensor sends each one its signed advert when it starts and once an hour. The list is empty at first, so nothing is announced.
+
 ## Not built yet
 
 - Refunds: a buyer who has paid relies on the sensor to deliver. Keep orders small with a sensor you don't know.
 - Selling has been tested with made-up transactions only.
-- The seller's withdrawals have no place to be published yet; the indexer will carry them.
+- The seller's withdrawals go to an indexer (`POST /v3/withdrawals`); no command sends them yet.
 - An address holds for one network. After a network change the settings need the new prefix.
 
 ## What a check does not show

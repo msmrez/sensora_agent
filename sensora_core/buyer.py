@@ -10,17 +10,44 @@ from . import documents, proof
 from .documents import Refused
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A sensor must answer itself. Otherwise it could send a buyer or an indexer to an address inside their network."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_open_url = urllib.request.build_opener(_NoRedirect).open
+
+
+def _load(request, seconds: float, most: int = 5_000_000) -> dict:
+    """The JSON answer. `seconds` holds for the whole answer, so a sensor cannot keep a caller busy by dripping data."""
+    end, data = time.monotonic() + seconds, b""
+    with _open_url(request, timeout=min(seconds, 15)) as answer:
+        while part := answer.read1(65536):
+            data += part
+            if len(data) > most:
+                raise Refused("the answer is too large")
+            if time.monotonic() > end:
+                raise TimeoutError("the answer took too long")
+    try:
+        found = json.loads(data)
+    except (ValueError, RecursionError):
+        found = None
+    if not isinstance(found, dict):
+        raise Refused("the answer is not in the right form")
+    return found
+
+
 def _get(url: str) -> dict:
-    with urllib.request.urlopen(url, timeout=15) as answer:
-        return json.loads(answer.read(5_000_000))
+    return _load(url, 30)
 
 
 def post(base: str, path: str, body: dict) -> dict:
     """Raises Refused with the sensor's own reason when it says no."""
     request = urllib.request.Request(base.rstrip("/") + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=60) as answer:
-            return json.loads(answer.read(5_000_000))
+        return _load(request, 120)
     except urllib.error.HTTPError as error:
         try:
             reason = str(json.loads(error.read(10_000))["error"])

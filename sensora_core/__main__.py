@@ -45,10 +45,23 @@ class Sensor:
                                   int(time.time()), config.get("area"))
         documents.check_advert(advert, int(time.time()))
         self.web = server.make_server(host or advert["address"], config["port"], advert, self.store, seller)
+        self.advert, self.indexers, self.announced = advert, config.get("indexers", []), 0
         self.place = f"[{advert['address']}]:{config['port']}"
+
+    def announce(self, now: int) -> None:
+        """Sends the advert to the indexers in the settings, once an hour, so that buyers can find this sensor."""
+        if now - self.announced < 3600:
+            return
+        self.announced = now
+        for url in self.indexers:
+            try:
+                buyer.post(url, "/v3/adverts", self.advert)
+            except (OSError, ValueError) as error:
+                print(f"{self.place}: not listed at {url}: {error}", file=sys.stderr, flush=True)
 
     def step(self, now: int) -> None:
         """One reading, then sign and record whatever hour has finished."""
+        self.announce(now)
         try:
             self.store.add(proof.reading(now, self.source.kind, self.source.read()))
         except (OSError, ValueError) as error:

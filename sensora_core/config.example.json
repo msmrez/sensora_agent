@@ -5,5 +5,6 @@
   "every_seconds": 300,
   "price_sats_per_reading": null,
   "area": null,
+  "indexers": [],
   "source": {"simulated": true}
 }

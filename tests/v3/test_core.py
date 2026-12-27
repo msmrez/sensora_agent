@@ -390,3 +390,24 @@ def test_two_readings_in_one_second_do_not_stop_a_sensor():
     store.add(proof.reading(NOW, "pm2_5", {"pm2_5": "7.0"}))
     with pytest.raises(ValueError, match="already a reading"):
         store.add(proof.reading(NOW, "pm2_5", {"pm2_5": "8.0"}))
+
+
+def test_redirects_and_junk_are_refused():
+    import urllib.error
+
+    class Bad(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302 if self.path == "/r" else 200)
+            self.send_header("Location", "/ok")
+            self.end_headers()
+            self.wfile.write(b"[1]")
+
+        def log_message(self, *args):
+            pass
+
+    web = serve(HTTPServer(("127.0.0.1", 0), Bad))
+    with pytest.raises(urllib.error.HTTPError):
+        buyer._get(f"http://127.0.0.1:{web.server_port}/r")
+    with pytest.raises(Refused, match="right form"):
+        buyer._get(f"http://127.0.0.1:{web.server_port}/ok")
+    web.shutdown()
