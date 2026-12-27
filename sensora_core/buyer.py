@@ -57,10 +57,14 @@ def post(base: str, path: str, body: dict) -> dict:
         raise Refused(f"the sensor answered {error.code}: {reason}") from None
 
 
-def check_advert(base: str, get=_get, now: int | None = None, withdrawals: list[dict] = (), known=None) -> dict:
-    """The advert, once whoever answers has shown that it holds the sensor's key."""
+def check_advert(base: str, get=_get, now: int | None = None, withdrawals: list[dict] = (), known=None,
+                 expect: str | None = None) -> dict:
+    """The advert, once whoever answers has shown that it holds the sensor's key. `expect` is the sensor_id you chose from a
+    list: name it whenever you go through a gateway, which could pass you on to another sensor."""
     base, now, nonce = base.rstrip("/"), int(now or time.time()), os.urandom(16).hex()
     advert = documents.check_advert(get(f"{base}/v3/advert"), now, withdrawals, known)
+    if expect is not None and advert["sensor_id"] != expect:
+        raise Refused("another sensor answered than the one you asked for")
     try:
         answer = get(f"{base}/v3/live?nonce={nonce}")
     except urllib.error.HTTPError:
@@ -69,13 +73,13 @@ def check_advert(base: str, get=_get, now: int | None = None, withdrawals: list[
 
 
 def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[dict] = (), known: list[dict] | None = None,
-                 look_up=payments.look_up) -> dict:
+                 look_up=payments.look_up, expect: str | None = None) -> dict:
     """Asks the sensor at `base` (http://[address]:port) for all it gives for free, and tests it.
 
     `known` is the owner chain from an earlier check. Not tested here: that the sensor measures correctly, and where it stands.
     """
     base, now = base.rstrip("/"), int(now or time.time())
-    advert = check_advert(base, get, now, withdrawals, known)
+    advert = check_advert(base, get, now, withdrawals, known, expect)
     host, warnings = urllib.parse.urlsplit(base).hostname, []
     try:
         direct = ipaddress.ip_address(host) == ipaddress.ip_address(advert["address"])
