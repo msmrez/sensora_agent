@@ -39,7 +39,7 @@ These run on the owner's own computer and ask for the wallet key. They don't sho
 python -m sensora_core own SENSOR_KEY > owner.json
 python -m sensora_core change owner.json --new-sensor-key KEY > owner-2.json     # a lost or stolen sensor key
 python -m sensora_core change owner.json --new-wallet-key KEY --new-sensor-key KEY > offer.json    # sold
-python -m sensora_core accept offer.json > owner-2.json                          # run by the new owner
+python -m sensora_core accept offer.json KEY > owner-2.json                      # run by the new owner, who made KEY on the sensor
 python -m sensora_core withdraw owner.json > withdrawal.json                     # stop sales; send it to the indexer
 ```
 

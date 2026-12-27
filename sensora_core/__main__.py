@@ -71,6 +71,7 @@ class Sensor:
             try:
                 buyer.post(url, "/v3/adverts", self.shop.advert)
             except (OSError, ValueError) as error:
+                self.announced = now - 3300  # try again in five minutes
                 print(f"{self.place}: not listed at {url}: {error}", file=sys.stderr, flush=True)
 
     def step(self, now: int) -> None:
@@ -167,7 +168,7 @@ def sign_ownership(args) -> list[dict] | dict:
     if args.command == "withdraw":
         return documents.withdrawal(wallet, _owners(args.owners), now)
     if args.command == "accept":
-        return documents.accept_owner(wallet, _owners(args.owners))
+        return documents.accept_owner(wallet, _owners(args.owners), args.sensor_key)
     if not (args.new_sensor_key or args.new_wallet_key):
         raise documents.Refused("name a new sensor key, a new wallet key, or both")
     return documents.change_owner(wallet, _owners(args.owners), now, args.new_wallet_key, args.new_sensor_key)
@@ -187,7 +188,9 @@ def main() -> None:
     change.add_argument("owners", help="the file that `own` or `change` made")
     change.add_argument("--new-sensor-key")
     change.add_argument("--new-wallet-key", help="the public key of the new owner's wallet; needs a new sensor key too")
-    commands.add_parser("accept", help="on the NEW owner's computer: take over a sensor that was sold to you").add_argument("owners")
+    accept = commands.add_parser("accept", help="on the NEW owner's computer: take over a sensor that was sold to you")
+    accept.add_argument("owners")
+    accept.add_argument("sensor_key", help="the key you made on the sensor yourself, as `key` shows it")
     commands.add_parser("withdraw", help=where + "sign that a sensor must not be sold").add_argument("owners")
     start = commands.add_parser("run", help="on the sensor: read, sign, record and answer")
     start.add_argument("config")

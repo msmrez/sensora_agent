@@ -70,6 +70,11 @@ class Store:
     def unrecorded(self) -> list[tuple[int, str]]:
         return self._all("SELECT start, fingerprint FROM hours WHERE batch_id IS NULL ORDER BY start")
 
+    def size(self, start: int) -> int:
+        """About how many bytes an hour's readings take in a delivery."""
+        return self._one("SELECT COALESCE(SUM(LENGTH(item) + 100), 0) FROM readings WHERE time >= ? AND time < ?",
+                         start, start + proof.HOUR)[0]
+
     def recorded(self, start: int, batch_id: str) -> None:
         self._write("UPDATE hours SET batch_id = ? WHERE start = ?", batch_id, start)
 

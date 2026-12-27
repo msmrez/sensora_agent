@@ -79,6 +79,8 @@ class Key:
 
 def verify(public_hex: str, kind: str, doc: dict, signature: str) -> bool:
     try:
+        if not re.fullmatch(r"([0-9a-f]{2})+", signature):  # one way to write a signature too
+            return False
         _public(public_hex).verify(bytes.fromhex(signature), _message(kind, doc), _ECDSA)
         return True
     except (InvalidSignature, ValueError, TypeError):

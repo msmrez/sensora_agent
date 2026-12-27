@@ -88,10 +88,13 @@ def change_owner(wallet: Key, owners: list[dict], now: int, new_wallet_public: s
         "sensor_key": new_sensor_public or present["sensor_key"], "pay_to": bsv_address(wallet_key), "time": now})]
 
 
-def accept_owner(wallet: Key, owners: list[dict]) -> list[dict]:
-    """Signed by the new owner, after the old one signed the change."""
+def accept_owner(wallet: Key, owners: list[dict], sensor_public: str) -> list[dict]:
+    """Signed by the new owner, after the old one signed the change. `sensor_public` is the key that the new owner made on the
+    sensor: the old one could have named a key of their own, and gone on signing readings."""
     if len(owners) < 2 or owners[-1].get("wallet_key") != wallet.public:
         raise Refused("this wallet is not named as the new owner")
+    if owners[-1].get("sensor_key") != sensor_public:
+        raise Refused("the old owner named another sensor key than the one you made")
     done = owners[:-1] + [{**owners[-1], "accepted": wallet.sign("accept", owners[-1])}]
     check_owners(done)
     return done
@@ -109,11 +112,17 @@ def check_owners(owners: list[dict]) -> dict:
     try:
         present = _open(owners[0], "owner", "wallet_key")
         identity = sha256(b"sensora/3/id\n", bytes.fromhex(present["wallet_key"]), bytes.fromhex(present["sensor_key"])).hex()
+        public_der(present["sensor_key"])
+        used = {present["sensor_key"]}
         for before, doc in zip(owners, owners[1:]):
             old, change = present, {name: value for name, value in doc.items() if name != "accepted"}
             present = _open(change, "change", "signed_by")
             if present["signed_by"] != old["wallet_key"] or present["previous"] != _hash(before):
                 raise Refused("a change of owner was not signed by the owner before")
+            public_der(present["sensor_key"])
+            if present["sensor_key"] != old["sensor_key"] and present["sensor_key"] in used:
+                raise Refused("a sensor key that was replaced can't come back")
+            used.add(present["sensor_key"])
             if present["wallet_key"] != old["wallet_key"]:
                 if present["sensor_key"] == old["sensor_key"]:
                     raise Refused("a new owner needs a new sensor key")
@@ -129,8 +138,10 @@ def check_owners(owners: list[dict]) -> dict:
 
 def continues(owners: list[dict], known: list[dict]) -> bool:
     """Whether `owners` is `known`, or `known` with later changes. An owner who signs the first statement twice makes two
-    documents that say the same, so the first one counts by its keys."""
-    return (len(owners) >= len(known) and owners[1:len(known)] == known[1:]
+    documents that say the same, so the first one counts by its keys. The same goes for a new owner who accepts twice."""
+    def said(chain):
+        return [{name: value for name, value in doc.items() if name != "accepted"} for doc in chain[1:len(known)]]
+    return (len(owners) >= len(known) and said(owners) == said(known)
             and all(owners[0][name] == known[0][name] for name in ("wallet_key", "sensor_key")))
 
 

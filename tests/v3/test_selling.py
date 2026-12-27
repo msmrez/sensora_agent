@@ -344,8 +344,37 @@ def test_hours_other_than_the_ordered_ones_are_refused(deal, shop):
 
 
 def test_pages_stay_small_enough_to_send():
-    hours = [{"count": n} for n in (3600, 3600, 3600, 3600, 20000, 5)]
-    assert [[h["count"] for h in page] for page in selling._pages(hours)] == [[3600, 3600], [3600, 3600], [20000], [5]]
+    sizes = [2, 2, 2, 2, 11, 1]
+    hours = [{"start": n} for n in range(6)]
+    assert [[h["start"] for h in page] for page in selling._pages(hours, lambda n: sizes[n] * 1_000_000)] == [[0, 1, 2], [3], [4], [5]]
+
+
+def test_a_large_order_arrives(shop):
+    """A weather station with 16 values, every 2 seconds for 6 hours."""
+    sensor, wallet, _, _ = shop
+    store, network, buyer = Store(":memory:"), Network(), Key.new()
+    values = {f"value_number_{n}": "1013.25" for n in range(16)}
+    with store.db:
+        store.db.executemany("INSERT INTO readings VALUES (?, ?, ?)", [
+            (at, json.dumps(proof.reading(at, "weather", values)), f"{at:064x}") for at in range(START, START + 6 * 3600, 2)])
+    store.close_hours(sensor, NOW)
+    seller = selling.Seller(sensor, store, bsv_address(wallet.public), PRICE, network.look_up)
+    quote = seller.quote(selling.order(buyer, sensor.public, START, START + 6 * 3600), NOW)
+    txid = network.pay(quote["pay_to"], quote["price_sats"], selling.memo(quote))
+    seller.unconfirmed_limit = 10 ** 9
+    asked, sizes, waits = post_to(seller, NOW), [], []
+
+    def busy(path, body):  # a gateway that says "wait" at every second request
+        sizes.append(0)
+        if len(sizes) % 2 == 0:
+            raise Refused("the sensor answered 429: busy")
+        answer = asked(path, body)
+        sizes[-1] = len(json.dumps(answer))
+        return answer
+
+    assert len(selling.collect_all(busy, buyer, quote, txid, no_chain, waits.append)["readings"]) == 10800
+    assert len(waits) == 0 or set(waits) == {10}
+    assert 1 < len([s for s in sizes if s]) and max(sizes) < 20_000_000
 
 
 def test_a_delivery_of_any_form_is_refused_or_right(deal):

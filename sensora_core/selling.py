@@ -9,6 +9,8 @@ The memo is a hash of the quote, so a payment counts for one quote only and says
 The buyer's key is in the quote, so someone who sees the payment on the blockchain cannot collect the readings.
 The sensor keeps nothing until a payment is found, so asking for quotes costs it nothing.
 """
+import time as clock
+
 from . import payments, proof, receipts, sealed, web
 from .documents import VERSION, Refused, _open, _signed, reads_strangers
 from .encoding import canonical, sha256
@@ -17,7 +19,8 @@ from .proof import HOUR
 from .store import Store
 
 MOST_HOURS = 31 * 24
-PAGE = 10_000             # readings in one answer, or one hour if that is more
+PAGE = 6_000_000          # bytes of readings in one answer, or one hour if that is more
+BIGGEST_HOUR = 12_000_000  # bytes; buyers accept answers of 25 MB
 PAY_WITHIN = 900          # seconds
 CLAIM_WITHIN = 7 * 86400  # seconds after that
 UNCONFIRMED_LIMIT = 1_000_000  # satoshis, about $0.14 in November 2026; a larger payment must be in a block first
@@ -49,14 +52,15 @@ def claim(buyer: Key, quote: dict, txid: str) -> dict:
                                     "txid": txid})
 
 
-def _pages(hours: list[dict]) -> list[list[dict]]:
+def _pages(hours: list[dict], size_of) -> list[list[dict]]:
     pages, size = [], PAGE
     for hour in hours:
-        if size + hour["count"] > PAGE:
+        more = size_of(hour["start"])
+        if size + more > PAGE:
             pages.append([])
             size = 0
         pages[-1].append(hour)
-        size += hour["count"]
+        size += more
     return pages
 
 
@@ -83,6 +87,8 @@ class Seller:
         hours = self.store.closed(start, end)
         if not hours:
             raise Refused("this sensor has no signed readings in that time")
+        if any(self.store.size(hour["start"]) > BIGGEST_HOUR for hour in hours):
+            raise Refused("an hour in that time is too large to send")  # said before anyone pays
         count = sum(hour["count"] for hour in hours)
         return _signed(self.sensor, "quote", {
             "v": VERSION, "type": "quote", "sensor_key": self.sensor.public, "buyer_key": body["buyer_key"],
@@ -109,7 +115,7 @@ class Seller:
         hours = self.store.closed(terms["from"], terms["to"])[:terms["hours"]]
         if digest([proof.fingerprint(hour) for hour in hours]) != terms["data"]:
             raise Refused("this sensor no longer has the readings in the quote")
-        pages = _pages(hours)
+        pages = _pages(hours, self.store.size)
         if type(page) is not int or not 0 <= page < len(pages):
             raise Refused("there is no such page")
         chosen = pages[page]
@@ -187,11 +193,18 @@ def check_delivery(quote: dict, hours: list[dict], look_up=payments.look_up) -> 
     return {"readings": readings, "hours": record, "warnings": warnings}
 
 
-def collect_all(post, buyer: Key, quote: dict, txid: str, look_up=payments.look_up) -> dict:
+def collect_all(post, buyer: Key, quote: dict, txid: str, look_up=payments.look_up, wait=clock.sleep) -> dict:
     """`post(path, body)` asks the sensor. Fetches every page, opens it and checks the whole."""
     signed_claim, hours, page, pages = claim(buyer, quote, txid), [], 0, 1
     while page < pages:
-        answer = post("/v3/readings", {"quote": quote, "claim": signed_claim, "page": page})
+        for tries in range(12, -1, -1):
+            try:
+                answer = post("/v3/readings", {"quote": quote, "claim": signed_claim, "page": page})
+                break
+            except Refused as reason:  # a gateway passes on so many requests a minute: keep what is here, and go on
+                if not (page and tries and "answered 429" in str(reason)):
+                    raise
+                wait(10)
         try:
             pages = min(int(answer["pages"]), MOST_HOURS)
             hours += sealed.unseal(buyer, answer["sealed"])["hours"]

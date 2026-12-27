@@ -16,7 +16,9 @@ def _caller(place: str) -> str:
         where = ipaddress.ip_address(place.split("%")[0])
     except ValueError:
         return place
-    return str(ipaddress.ip_network((where, 64), strict=False)) if where.version == 6 and not where.ipv4_mapped else str(where)
+    if where.version == 6 and where.ipv4_mapped:
+        where = where.ipv4_mapped
+    return str(ipaddress.ip_network((where, 64), strict=False)) if where.version == 6 else str(where)
 
 
 def _is_here(caller: str) -> bool:
@@ -27,16 +29,24 @@ class Limit:
     """So many a minute from one caller, and so many from everyone together."""
 
     def __init__(self, each: int, total: int):
-        self.each, self.total, self.recent, self.lock = each, total, [], threading.Lock()
+        self.each, self.total, self.recent, self.lock = each, total, [], threading.RLock()
 
-    def allows(self, caller: str = "") -> bool:
+    def has_room(self, caller: str = "") -> bool:
         with self.lock:
             now = time.monotonic()
             self.recent = [item for item in self.recent if item[0] > now - 60]
-            if len(self.recent) >= self.total or (
-                    caller and not _is_here(caller) and sum(item[1] == caller for item in self.recent) >= self.each):
+            return len(self.recent) < self.total and (
+                not caller or _is_here(caller) or sum(item[1] == caller for item in self.recent) < self.each)
+
+    def count(self, caller: str = "") -> None:
+        with self.lock:
+            self.recent.append((time.monotonic(), caller))
+
+    def allows(self, caller: str = "") -> bool:
+        with self.lock:
+            if not self.has_room(caller):
                 return False
-            self.recent.append((now, caller))
+            self.count(caller)
             return True
 
 
@@ -45,8 +55,13 @@ def serve(host: str, port: int, get, post) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         timeout = 10  # seconds; a caller that says nothing must not hold a thread
 
+        def _who(self) -> str:
+            """A web server on this computer names its own caller last in X-Forwarded-For. From anyone else it means nothing."""
+            caller, named = _caller(self.client_address[0]), self.headers.get("X-Forwarded-For")
+            return _caller(named.split(",")[-1].strip()) if named and _is_here(caller) else caller
+
         def do_GET(self):
-            self._send(*get(self.path, _caller(self.client_address[0])))
+            self._send(*get(self.path, self._who()))
 
         def do_POST(self):
             try:
@@ -56,7 +71,7 @@ def serve(host: str, port: int, get, post) -> ThreadingHTTPServer:
                 body = json.loads(self.rfile.read(size))
             except (ValueError, RecursionError):
                 return self._send(400, {"error": f"Send one JSON object of {LARGEST_REQUEST:,} bytes at most."})
-            self._send(*post(self.path, body, _caller(self.client_address[0])))
+            self._send(*post(self.path, body, self._who()))
 
         def do_OPTIONS(self):  # a page on another site asks this before it sends an order
             self.send_response(204)

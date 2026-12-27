@@ -4,6 +4,7 @@ import io
 import ipaddress
 import json
 import os
+import random
 import socket
 import threading
 import time
@@ -14,13 +15,17 @@ from . import documents, payments, proof, receipts
 from .documents import Refused, reads_strangers
 
 
-def _load(url: str, seconds: float, body: dict | None = None, most: int = 5_000_000) -> dict:
+LARGEST_ANSWER, LARGEST_DELIVERY = 5_000_000, 25_000_000  # bytes
+
+
+def _load(url: str, seconds: float, body: dict | None = None, most: int | None = None) -> dict:
     """The JSON answer to a GET, or to a POST of `body`.
 
     The deadline holds for everything, headers included: a watchdog cuts the connection, so nobody keeps a caller busy by
     dripping data. Redirects are errors: a sensor must answer itself, not send a caller to an address in their own network.
     """
     parts = urllib.parse.urlsplit(url)
+    most = most or (LARGEST_DELIVERY if parts.path.endswith("/v3/readings") else LARGEST_ANSWER)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError("not a web address")
     kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
@@ -135,6 +140,8 @@ def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[
         warnings.append("You reached the sensor at another address than its own, such as a gateway.")
     if advert["last_hour"]["start"] < now - 3 * proof.HOUR:
         warnings.append("The newest signed hour is old.")
+    if recorded["with_receipt"] and recorded["looked_up"] != receipts.IN_BLOCK:
+        warnings.append(f"The blockchain record of a signed hour: {recorded['looked_up']}.")
     if recorded["with_receipt"] < recorded["signed"]:
         warnings.append(f"Signed hours not recorded on the blockchain: {recorded['signed'] - recorded['with_receipt']} of the "
                         f"last {recorded['signed']}.")
@@ -145,12 +152,13 @@ def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[
 
 @reads_strangers
 def check_hours(answer: dict, advert: dict, look_up=payments.look_up, now: int | None = None) -> dict:
-    """Checks the signed hours and their receipts offline, and looks up the newest receipt's transaction."""
+    """Checks the signed hours and their receipts offline, and looks up the transactions of the newest, the oldest and one
+    more receipt. One at random, so a history that was made up later can't be hidden behind two good ends."""
     try:
         hours, slips = answer["hours"], answer["receipts"]
         if not hours or len(hours) != len(slips) or len(hours) > 1000:
             raise Refused("the list of signed hours is not in the right form")
-        newest_receipt, found = None, {}
+        slipped, found = {}, {}
         for hour, slip in zip(hours, slips):
             body = documents._open(hour, "hour", "sensor_key")
             if body["sensor_key"] != advert["sensor_key"] or body["start"] in found:
@@ -160,13 +168,14 @@ def check_hours(answer: dict, advert: dict, look_up=payments.look_up, now: int |
             found[body["start"]] = proof.fingerprint(hour)
             if slip is not None:
                 receipts.check(slip, found[body["start"]])
-                newest_receipt = max(newest_receipt or (0,), (body["start"], slip), key=lambda pair: pair[0])
+                slipped[body["start"]] = slip
         if found.get(advert["last_hour"]["start"]) != advert["last_hour"]["fingerprint"]:
             raise Refused("the sensor gives two versions of its newest hour")
     except (KeyError, TypeError):
         raise Refused("the list of signed hours is not in the right form") from None
-    state = receipts.MISSING
-    if newest_receipt:
-        state = receipts.on_chain(newest_receipt[1], found[newest_receipt[0]], look_up, newest_receipt[0])
-    return {"signed": len(hours), "with_receipt": sum(slip is not None for slip in slips), "newest_receipt": state,
+    states = {start: receipts.on_chain(slipped[start], found[start], look_up, start)
+              for start in {max(slipped), min(slipped), random.choice(list(slipped))}} if slipped else {}
+    state = states[max(slipped)] if slipped else receipts.MISSING
+    return {"looked_up": next((other for other in states.values() if other != receipts.IN_BLOCK), state),
+            "signed": len(hours), "with_receipt": sum(slip is not None for slip in slips), "newest_receipt": state,
             "fingerprints": found}

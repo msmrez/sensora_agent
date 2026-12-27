@@ -192,11 +192,13 @@ def test_a_sale_needs_both_owners_and_a_new_key(sensor, wallet):
     with pytest.raises(Refused, match="not accepted"):  # nobody becomes an owner without agreeing
         documents.check_owners(offer)
     with pytest.raises(Refused, match="not named"):
-        documents.accept_owner(Key.new(), offer)
+        documents.accept_owner(Key.new(), offer, spare.public)
     forged = offer[:1] + [{**offer[1], "accepted": wallet.sign("accept", offer[1])}]
     with pytest.raises(Refused, match="not accepted"):
         documents.check_owners(forged)
-    sold = documents.accept_owner(new, offer)
+    with pytest.raises(Refused, match="another sensor key"):
+        documents.accept_owner(new, offer, Key.new().public)
+    sold = documents.accept_owner(new, offer, spare.public)
     assert documents.check_owners(sold)["pay_to"] == bsv_address(new.public)
     with pytest.raises(Refused, match="present owner"):
         documents.change_owner(wallet, sold, NOW)
@@ -534,7 +536,7 @@ def test_sensor_fetches_receipts_and_buyer_sees_them(full_store, sensor, wallet,
             fingerprints[name] = body["items"][0]["file_hash"]
             return {"batch_id": name, "records": [{"receipt": receipt_for(fingerprints[name], None)}]}
         broadcast.append(path)
-        return {"records": [{"receipt": receipt_for(fingerprints[path.rsplit("/", 1)[1]], "dd" * 32)}]}
+        return {"records": [{"receipt": receipt_for(fingerprints[path.rsplit("/", 1)[1]], fingerprints[path.rsplit("/", 1)[1]])}]}
 
     shop = shop_of(sensor, wallet, full_store)
     recorder.record_hours(full_store, sensor[0].public, service)
@@ -543,8 +545,9 @@ def test_sensor_fetches_receipts_and_buyer_sees_them(full_store, sensor, wallet,
     recorder.record_hours(full_store, sensor[0].public, service)
     recorder.record_hours(full_store, sensor[0].public, service)
     assert len(broadcast) == 2  # asked until there is a transaction, and then no more
-    raw, _ = transaction(b"\0\x6a\x20" + bytes.fromhex(full_store.receipt(START)["anchor"]["merkle"]["root"]))
-    found = buyer.check_sensor("http://x:1", direct(shop), NOW, look_up=lambda txid: (raw, True))
+    slips = [full_store.receipt(start) for start in [hour["start"] for hour in full_store.hours()]]
+    chain = {slip["anchor"]["txid"]: transaction(b"\0\x6a\x20" + bytes.fromhex(slip["anchor"]["merkle"]["root"]))[0] for slip in slips}
+    found = buyer.check_sensor("http://x:1", direct(shop), NOW, look_up=lambda txid: (chain[txid], True))
     assert found["blockchain"]["with_receipt"] == 2 and found["blockchain"]["newest_receipt"] == receipts.IN_BLOCK
     assert not any("not recorded" in warning for warning in found["warnings"])
 
@@ -772,3 +775,55 @@ def test_limits_are_fair():
     limit = Limit(2, 5)
     assert [limit.allows("a") for _ in range(3)] == [True, True, False]
     assert limit.allows("b") and [limit.allows("127.0.0.1") for _ in range(3)] == [True, True, False]
+
+
+def test_accepting_twice_is_the_same_sale(wallet):
+    sensor, new, spare, third = Key.new(), Key.new(), Key.new(), Key.new()
+    first = [documents.owner_statement(wallet, sensor.public, NOW)]
+    offer = documents.change_owner(wallet, first, NOW, new.public, spare.public)
+    one, two = (documents.accept_owner(new, offer, spare.public) for _ in range(2))
+    assert documents.continues(one, two) and documents.continues(two, one)
+    later = documents.change_owner(new, two, NOW, None, third.public)
+    assert documents.continues(later, one) and not documents.continues(one, later)
+    assert documents.withdrawn(one, [documents.withdrawal(new, two, NOW)])
+
+
+def test_a_replaced_key_cannot_come_back(wallet):
+    sensor, spare, new = Key.new(), Key.new(), Key.new()
+    chain = documents.change_owner(wallet, [documents.owner_statement(wallet, sensor.public, NOW)], NOW, None, spare.public)
+    offer = documents.change_owner(wallet, chain, NOW, new.public, sensor.public)
+    with pytest.raises(Refused, match="can't come back"):
+        documents.accept_owner(new, offer, sensor.public)
+    with pytest.raises(Refused, match="form"):
+        documents.check_owners([documents.owner_statement(wallet, sensor.public.upper(), NOW)])
+
+
+def test_made_up_history_is_reported_before_paying(sensor, wallet):
+    """A history made up today and recorded a minute ago: its newest hour is fine, the others are late."""
+    store, network = Store(":memory:"), {}
+    for at in range(NOW - NOW % 3600 - 160 * 3600, NOW - NOW % 3600, 3600):
+        store.add(proof.reading(at, "pm2_5", {"pm2_5": "7.0"}))
+    store.close_hours(sensor[0], NOW)
+    for start, fingerprint in store.unrecorded():
+        slip = receipt_for(fingerprint)
+        raw, txid = transaction(b"\0\x6a\x20" + bytes.fromhex(slip["anchor"]["merkle"]["root"]))
+        slip["anchor"]["txid"], network[txid] = txid, raw
+        store.recorded(start, "b")
+        store.add_receipt(start, slip)
+    found = buyer.check_sensor("http://x:1", direct(shop_of(sensor, wallet, store)), NOW, look_up=lambda t: (network[t], NOW - 60))
+    assert found["blockchain"]["newest_receipt"] == receipts.IN_BLOCK
+    assert any("more than a day after" in warning for warning in found["warnings"])
+
+
+def test_who_calls_through_a_web_server():
+    from sensora_core import web
+    assert web._caller("::ffff:127.0.0.1") == "127.0.0.1" and web._is_here(web._caller("::1"))
+    seen = []
+    site = web.serve("127.0.0.1", 0, lambda target, caller: seen.append(caller) or (200, {}), None)
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    import urllib.request
+    for named in ("198.51.100.7", "1.1.1.1, 2001:db8:5:6::9", None):
+        request = urllib.request.Request(f"http://127.0.0.1:{site.server_port}/", headers={"X-Forwarded-For": named} if named else {})
+        urllib.request.urlopen(request, timeout=5).read()
+    site.shutdown()
+    assert seen == ["198.51.100.7", "2001:db8:5:6::/64", "127.0.0.1"]
