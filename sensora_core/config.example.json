@@ -1,0 +1,8 @@
+{
+  "owner_statement": "owner.json",
+  "prefix": "2001:db8:1:2::/64",
+  "port": 8291,
+  "every_seconds": 300,
+  "area": null,
+  "source": {"simulated": true}
+}

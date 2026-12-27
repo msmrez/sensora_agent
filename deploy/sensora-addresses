@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Puts each sensor's own IPv6 address on the server (up) or takes it off (down). Run as root by sensora-v3.service.
+# It touches only addresses listed in /etc/sensora, lasts until the service stops, and edits no network settings file.
+set -uo pipefail
+failed=0
+for file in "${SENSORA_CONFIG:-/etc/sensora}"/*.env; do
+    [ -e "$file" ] || continue
+    address=$(sed -n 's/^ADDRESS=//p' "$file") interface=$(sed -n 's/^INTERFACE=//p' "$file")
+    [ -n "$address" ] && [ -n "$interface" ] || continue
+    case "${1:-}" in
+        # preferred_lft 0: the server's other traffic never leaves from a sensor's address.
+        up) ip -6 addr replace "$address/128" dev "$interface" nodad preferred_lft 0 valid_lft forever || failed=1 ;;
+        down) ip -6 addr del "$address/128" dev "$interface" 2>/dev/null || true ;;
+        *) echo "Usage: sensora-addresses up|down" >&2; exit 1 ;;
+    esac
+done
+[ "$failed" = 0 ] || echo "Some sensor addresses could not be added; the other sensors still start." >&2

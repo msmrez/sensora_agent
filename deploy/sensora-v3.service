@@ -1,0 +1,36 @@
+# Installed by deploy/sensora-server. One small process runs every sensor in /etc/sensora, each on its own address.
+[Unit]
+Description=Sensora v3 sensors
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sensora
+Group=sensora
+WorkingDirectory=/opt/sensora
+# Optional: TIMESTAMPED_API_KEY. Without this file nothing is recorded publicly.
+EnvironmentFile=-/etc/sensora/timestamped.env
+# The two lines with + are the only ones that run as root.
+ExecStartPre=+/opt/sensora/sensora-addresses up
+ExecStart=/usr/bin/python3 -m sensora_core serve /etc/sensora /var/lib/sensora
+ExecStopPost=+/opt/sensora/sensora-addresses down
+Restart=on-failure
+RestartSec=30
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ReadWritePaths=/var/lib/sensora
+UMask=0077
+MemoryMax=150M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

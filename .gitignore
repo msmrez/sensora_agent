@@ -4,3 +4,8 @@ key.txt
 __pycache__/
 .DS_Store
 venv/
+
+# v3: keys, settings and data of a sensor
+sensor/
+*.key
+*.owner.json

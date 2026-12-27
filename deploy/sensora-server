@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Sets up Sensora sensors on one Linux server. See deploy/README.md for what each command changes.
+#
+#   sudo deploy/sensora-server install
+#   sudo deploy/sensora-server add NAME PREFIX/64 INTERFACE PORT [CONFIG.json]
+#   sudo deploy/sensora-server start NAME OWNER_STATEMENT.json
+#   sudo deploy/sensora-server remove NAME
+#   deploy/sensora-server list
+#
+# Put DRY_RUN=1 in front to see what install, start or remove would run, without running it.
+set -euo pipefail
+
+CODE=/opt/sensora CONFIG=/etc/sensora DATA=/var/lib/sensora UNIT=/etc/systemd/system/sensora-v3.service
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+die() { echo "$*" >&2; exit 1; }
+do_() { if [ -n "${DRY_RUN:-}" ]; then echo "would run: $*"; else "$@"; fi; }
+as_sensora() { (cd "$CODE" && runuser -u sensora -- python3 -m sensora_core "$@"); }
+need_root() { [ -n "${DRY_RUN:-}" ] || [ "$(id -u)" = 0 ] || die "Run this with sudo."; }
+good_name() { [[ "${1:-}" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "Use a short sensor name of small letters, digits and hyphens."; }
+
+install_() {
+    need_root
+    [ ! -e "$CODE" ] || [ -d "$CODE/sensora_core" ] || die "$CODE already exists and is something else. Nothing was changed."
+    [ ! -e "$UNIT" ] || grep -q "sensora-server" "$UNIT" || die "$UNIT already exists and is something else. Nothing was changed."
+    /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "Python 3.10 or newer is needed."
+    /usr/bin/python3 -c 'import hashlib; hashlib.new("ripemd160")' 2>/dev/null || die "This system's OpenSSL is too old. Ubuntu 24.04 or Debian 12 works."
+    /usr/bin/python3 -c 'import cryptography' 2>/dev/null || {
+        command -v apt-get >/dev/null || die "Install your system's cryptography package for Python 3, then run this again."
+        do_ apt-get install -y python3-cryptography
+    }
+    id sensora >/dev/null 2>&1 || do_ useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin sensora
+    do_ install -d -m 0755 "$CODE" "$CODE/sensora_core" "$CONFIG"
+    do_ install -d -m 0711 "$DATA"
+    do_ install -m 0644 "$HERE"/../sensora_core/*.py "$CODE/sensora_core/"
+    do_ install -m 0755 "$HERE/sensora-addresses" "$CODE/"
+    do_ install -m 0644 "$HERE/sensora-v3.service" "$UNIT"
+    do_ systemctl daemon-reload
+    echo "Installed. No sensor is running and no port is open yet."
+}
+
+add() {
+    need_root
+    [ -z "${DRY_RUN:-}" ] || die "add has no dry run: it only makes a key and settings, and starts nothing."
+    local name=${1:-} prefix=${2:-} interface=${3:-} port=${4:-} config=${5:-}
+    good_name "$name"
+    [ -d "$CODE/sensora_core" ] || die "Run install first."
+    [[ -n "$prefix" && -n "$interface" && "$port" =~ ^[0-9]{4,5}$ && "$port" -ge 1024 && "$port" -le 65535 ]] ||
+        die "Usage: add NAME PREFIX/64 INTERFACE PORT [CONFIG.json], with a port from 1024 to 65535"
+    # A service listening on every IPv6 address would clash. Adding a sensor again on its own port is fine.
+    ! ss -Hltn "sport = :$port" | grep -Eq '(\[::\]|\*):' ||
+        die "Another service already listens on port $port at every address. Pick another port."
+    [ -e "/sys/class/net/$interface" ] || die "This server has no network interface called $interface."
+    [ -z "$config" ] || [ -f "$config" ] || die "There is no file $config."
+    /usr/bin/python3 -c 'import ipaddress, sys
+network = ipaddress.IPv6Network(sys.argv[1])
+sys.exit(network.prefixlen != 64)' "$prefix" 2>/dev/null || die "$prefix is not an IPv6 network of size /64, such as 2001:db8:1:2::/64."
+
+    install -d -m 0700 -o sensora -g sensora "$DATA/$name"
+    local key address
+    key=$(as_sensora --folder "$DATA/$name" key)
+    address=$(as_sensora --folder "$DATA/$name" address "$prefix")
+    # The settings file is the example unless one is given; the network and the owner's file are always filled in here.
+    /usr/bin/python3 - "${config:-$HERE/../sensora_core/config.example.json}" "$prefix" "$CONFIG/$name.owner.json" "$port" \
+        > "$CONFIG/$name.json.new" <<'PY'
+import json, sys
+settings = json.load(open(sys.argv[1]))
+settings.update(prefix=sys.argv[2], owner_statement=sys.argv[3], port=int(sys.argv[4]))
+print(json.dumps(settings, indent=2))
+PY
+    chmod 0644 "$CONFIG/$name.json.new" && mv "$CONFIG/$name.json.new" "$CONFIG/$name.json"
+    printf 'ADDRESS=%s\nINTERFACE=%s\n' "$address" "$interface" > "$CONFIG/$name.env"
+    echo "Sensor:   $name"
+    echo "Key:      $key"
+    echo "Address:  $address"
+    echo "Settings: $CONFIG/$name.json"
+    echo
+    echo "Next, on your own computer (never here), sign that this sensor is yours:"
+    echo "  python -m sensora_core own $key > $name.owner.json"
+    echo "Copy that file here, then: sudo deploy/sensora-server start $name $name.owner.json"
+}
+
+start() {
+    need_root
+    local name=${1:-} owner=${2:-}
+    good_name "$name"
+    [ -f "$CONFIG/$name.json" ] || die "Add this sensor first."
+    if [ -n "$owner" ]; then
+        [ -f "$owner" ] || die "There is no file $owner."
+        do_ install -m 0644 "$owner" "$CONFIG/$name.owner.json"
+    elif [ ! -f "$CONFIG/$name.owner.json" ]; then
+        die "Give the owner statement: start $name OWNER_STATEMENT.json"
+    fi
+    do_ systemctl enable sensora-v3
+    do_ systemctl restart sensora-v3
+    local address port
+    address=$(sed -n 's/^ADDRESS=//p' "$CONFIG/$name.env")
+    port=$(sed -n 's/^  "port": \([0-9]*\),*$/\1/p' "$CONFIG/$name.json")
+    echo "Started. The firewall was not changed. If it blocks incoming traffic, this lets buyers reach this sensor only:"
+    echo "  sudo ufw allow proto tcp to $address port $port"
+    echo "Then test it from another computer: python -m sensora_core check http://[$address]:$port"
+}
+
+remove() {
+    need_root
+    good_name "${1:-}"
+    [ ! -f "$CONFIG/$1.env" ] || echo "If you opened the firewall for it, close it again: sudo ufw status numbered, then ufw delete NUMBER" \
+        "for $(sed -n 's/^ADDRESS=//p' "$CONFIG/$1.env")"
+    # Stopping first takes this sensor's address off the server, while its settings are still there to say which.
+    do_ systemctl stop sensora-v3
+    do_ rm -f "$CONFIG/$1.json" "$CONFIG/$1.env" "$CONFIG/$1.owner.json"
+    if compgen -G "$CONFIG/*.owner.json" >/dev/null; then do_ systemctl start sensora-v3; else do_ systemctl disable sensora-v3; fi
+    echo "Its key and readings are kept in $DATA/$1. Delete that folder yourself if you no longer want them."
+}
+
+list() {
+    local file name address state
+    for file in "$CONFIG"/*.env; do
+        [ -e "$file" ] && [ "$file" != "$CONFIG/timestamped.env" ] || continue
+        name=$(basename "$file" .env) address=$(sed -n 's/^ADDRESS=//p' "$file") state="not running"
+        ! ss -Hltn | grep -qF "[$address]:" || state="answering"
+        echo "$name  $address  $state"
+    done
+}
+
+case "${1:-}" in
+    install) install_ ;;
+    add|start|remove|list) "$@" ;;
+    *) sed -n '2,10p' "${BASH_SOURCE[0]}"; exit 1 ;;
+esac
