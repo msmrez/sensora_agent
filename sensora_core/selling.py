@@ -39,7 +39,7 @@ def digest(fingerprints: list[str]) -> str:
 
 
 def memo(quote: dict) -> str:
-    return "sensora3:" + sha256(canonical(quote)).hex()
+    return payments.MEMO + sha256(canonical(quote)).hex()
 
 
 def order(buyer: Key, sensor_key: str, start: int, end: int) -> dict:

@@ -26,7 +26,7 @@ python -m sensora_core collect http://[ADDRESS]:8291 TRANSACTION_ID             
 
 The payment is one ordinary BSV transaction with two outputs: the price to the address, and `OP_FALSE OP_RETURN` with the memo. This code never makes or sends a payment. The steps and the checks on both sides are in `selling.py`; the web addresses are in `server.py`.
 
-- A payment counts for one quote, and only the buyer who asked for the quote can collect.
+- A payment counts for one quote, one memo to a transaction, and only the buyer who asked for the quote can collect.
 - The buyer's side refuses a quote that pays anyone but the owner, or goes over the buyer's limit, and checks that the delivery is exactly what was quoted.
 - A payment over 1,000,000 satoshis (`wait_for_block_over_sats`) must be in a block before the sensor delivers.
 - Selling is off until the settings name `price_sats_per_reading`.

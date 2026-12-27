@@ -97,10 +97,15 @@ def memo_script(memo: str) -> bytes:
     return b"\x00\x6a" + bytes([len(data)]) + data
 
 
+MEMO = "sensora3:"
+
+
 def pays(raw: bytes, address: str, sats: int, memo: str) -> bool:
+    """Whether the transaction pays for this memo and for no other: one output must not count for two orders."""
     try:
         found = outputs(raw)
     except IndexError:
         return False
-    script, note = pay_script(address), memo_script(memo)
-    return any(s == note or s == note[1:] for _, s in found) and any(s == script and v >= sats for v, s in found)
+    script, note, start = pay_script(address), memo_script(memo), memo_script(memo)[:3] + MEMO.encode()
+    memos = [s for _, s in found if s.startswith((start, start[1:]))]
+    return len(memos) == 1 and memos[0] in (note, note[1:]) and any(s == script and v >= sats for v, s in found)

@@ -152,6 +152,18 @@ def test_one_payment_buys_one_quote(deal):
         post_to(seller)("/v3/readings", {"quote": second, "claim": selling.claim(buyer, quote, txid)})
 
 
+def test_one_output_cannot_pay_for_two_orders(deal):
+    """One transaction with both memos and a single payment."""
+    seller, network, buyer, _, quote, _ = deal
+    second = seller.quote(selling.order(buyer, quote["sensor_key"], START, END - 3600), NOW)
+    raw, txid = transaction((quote["price_sats"], payments.pay_script(quote["pay_to"])),
+                            (0, payments.memo_script(selling.memo(quote))), (0, payments.memo_script(selling.memo(second))[1:]))
+    network.known[txid] = raw
+    for each in (quote, second):
+        with pytest.raises(Refused, match="does not pay the quote"):
+            selling.collect_all(post_to(seller), buyer, each, txid, no_chain)
+
+
 def test_large_payment_must_be_in_a_block(shop):
     sensor, wallet, store, _ = shop
     network, buyer = Network(), Key.new()
