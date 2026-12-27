@@ -13,6 +13,9 @@ from .keys import Key, public_der
 from .store import Store
 
 
+REFUSED = {"check": "Do not buy", "quote": "Do not buy", "collect": "Not collected", "verify": "Not good"}
+
+
 def _state(folder: Path) -> tuple[Key, bytes]:
     folder.mkdir(parents=True, exist_ok=True)
     key, saved = Key.load_or_create(folder / "sensor.key"), folder / "modifier.txt"
@@ -145,6 +148,17 @@ def check(args) -> dict:
     return {name: value for name, value in found.items() if name != "owners"}
 
 
+def verify(args) -> dict:
+    """A delivery saved from the marketplace page or by someone else: {"quote", "hours"}."""
+    saved = json.loads(Path(args.file).read_text())
+    try:
+        found = selling.check_delivery(saved["quote"], saved["hours"])
+        return {"sensor_key": saved["quote"]["sensor_key"], "readings": len(found["readings"]), "hours": found["hours"],
+                "warnings": found["warnings"]}
+    except (KeyError, TypeError):
+        raise documents.Refused("this is not a saved delivery") from None
+
+
 def sign_ownership(args) -> list[dict] | dict:
     wallet, now = Key.from_wif(getpass.getpass("Present owner's wallet key (WIF), not shown and not saved: ")), int(time.time())
     if args.command == "own":
@@ -192,6 +206,7 @@ def main() -> None:
     for command in (ask, get):
         command.add_argument("--quote-file", default="quote.json")
         command.add_argument("--buyer-key", default="buyer.key", help="made on first use; it holds no money")
+    commands.add_parser("verify", help="test a saved delivery, and look its receipts up on the blockchain").add_argument("file")
     args = parser.parse_args()
 
     if args.command == "key":
@@ -210,11 +225,12 @@ def main() -> None:
     elif args.command == "serve":
         serve(Path(args.configs), Path(args.data))
     else:
-        act = {"check": lambda: check(args), "quote": lambda: ask_quote(args), "collect": lambda: collect(args)}
+        act = {"check": lambda: check(args), "quote": lambda: ask_quote(args), "collect": lambda: collect(args),
+               "verify": lambda: verify(args)}
         try:
             print(json.dumps(act[args.command](), indent=2, ensure_ascii=False))
         except documents.Refused as reason:
-            sys.exit(f"{'Not collected' if args.command == 'collect' else 'Do not buy'}: {reason}")
+            sys.exit(f"{REFUSED[args.command]}: {reason}")
         except OSError as error:
             sys.exit(f"The sensor could not be reached: {error}")
 

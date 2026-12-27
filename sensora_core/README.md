@@ -22,6 +22,8 @@ python -m sensora_core quote http://[ADDRESS]:8291 2027-01-30 2027-01-31 --most 
 python -m sensora_core collect http://[ADDRESS]:8291 TRANSACTION_ID                   # after your wallet has paid
 ```
 
+`verify FILE` tests a delivery that someone saved, for example from the marketplace page, and looks its receipts up.
+
 The payment is one ordinary BSV transaction with two outputs: the price to the address, and `OP_FALSE OP_RETURN` with the memo. This code never makes or sends a payment. The steps and the checks on both sides are in `selling.py`; the web addresses are in `server.py`.
 
 - A payment counts for one quote, and only the buyer who asked for the quote can collect.

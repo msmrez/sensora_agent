@@ -5,12 +5,13 @@
 #   sudo deploy/sensora-server add NAME PREFIX/64 INTERFACE PORT [CONFIG.json]
 #   sudo deploy/sensora-server start NAME OWNER_STATEMENT.json
 #   sudo deploy/sensora-server remove NAME
+#   sudo deploy/sensora-server uninstall [--delete-keys]
 #   deploy/sensora-server list
 #
-# Put DRY_RUN=1 in front to see what install, start or remove would run, without running it.
+# Install again to update. Put DRY_RUN=1 in front to see what install, start, remove or uninstall would run, without running it.
 set -euo pipefail
 
-CODE=/opt/sensora CONFIG=/etc/sensora DATA=/var/lib/sensora UNIT=/etc/systemd/system/sensora-v3.service
+CODE=/opt/sensora CONFIG=/etc/sensora DATA=/var/lib/sensora UNITS=/etc/systemd/system
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 die() { echo "$*" >&2; exit 1; }
@@ -22,7 +23,8 @@ good_name() { [[ "${1:-}" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "Use a short senso
 install_() {
     need_root
     [ ! -e "$CODE" ] || [ -d "$CODE/sensora_core" ] || die "$CODE already exists and is something else. Nothing was changed."
-    [ ! -e "$UNIT" ] || grep -q "sensora-server" "$UNIT" || die "$UNIT already exists and is something else. Nothing was changed."
+    [ ! -e "$UNITS/sensora-v3.service" ] || grep -q "sensora-server" "$UNITS/sensora-v3.service" ||
+        die "$UNITS/sensora-v3.service already exists and is something else. Nothing was changed."
     /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "Python 3.10 or newer is needed."
     /usr/bin/python3 -c 'import hashlib; hashlib.new("ripemd160")' 2>/dev/null || die "This system's OpenSSL is too old. Ubuntu 24.04 or Debian 12 works."
     /usr/bin/python3 -c 'import cryptography' 2>/dev/null || {
@@ -34,9 +36,14 @@ install_() {
     do_ install -d -m 0711 "$DATA"
     do_ install -m 0644 "$HERE"/../sensora_core/*.py "$CODE/sensora_core/"
     do_ install -m 0755 "$HERE/sensora-addresses" "$CODE/"
-    do_ install -m 0644 "$HERE/sensora-v3.service" "$UNIT"
+    do_ install -m 0644 "$HERE"/sensora-v3*.service "$HERE/sensora-v3-addresses.timer" "$UNITS/"
     do_ systemctl daemon-reload
-    echo "Installed. No sensor is running and no port is open yet."
+    if systemctl is-active --quiet sensora-v3 2>/dev/null; then
+        do_ systemctl restart sensora-v3
+        echo "Updated, and the sensors were restarted. Their keys, settings and readings are as they were."
+    else
+        echo "Installed. No sensor is running and no port is open yet."
+    fi
 }
 
 add() {
@@ -113,6 +120,24 @@ remove() {
     echo "Its key and readings are kept in $DATA/$1. Delete that folder yourself if you no longer want them."
 }
 
+uninstall() {
+    need_root
+    [ -d "$CODE/sensora_core" ] || die "Sensora is not installed here."
+    do_ systemctl disable --now sensora-v3
+    do_ rm -f "$UNITS/sensora-v3.service" "$UNITS/sensora-v3-addresses.service" "$UNITS/sensora-v3-addresses.timer"
+    do_ systemctl daemon-reload
+    do_ rm -rf "$CODE" "$CONFIG"
+    if [ "${1:-}" = --delete-keys ]; then
+        do_ rm -rf "$DATA"
+        do_ userdel sensora
+        echo "Everything is gone, the sensors' keys and readings too."
+    else
+        echo "The sensors' keys and readings are kept in $DATA, and so is the user sensora who owns them."
+        echo "To delete those too, which can't be undone: rm -rf $DATA && userdel sensora"
+    fi
+    echo "Close the firewall openings you made for the sensors: sudo ufw status numbered, then ufw delete NUMBER"
+}
+
 list() {
     local file name address state
     for file in "$CONFIG"/*.env; do
@@ -125,6 +150,6 @@ list() {
 
 case "${1:-}" in
     install) install_ ;;
-    add|start|remove|list) "$@" ;;
-    *) sed -n '2,10p' "${BASH_SOURCE[0]}"; exit 1 ;;
+    add|start|remove|uninstall|list) "$@" ;;
+    *) sed -n '2,11p' "${BASH_SOURCE[0]}"; exit 1 ;;
 esac

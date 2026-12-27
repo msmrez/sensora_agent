@@ -2,7 +2,7 @@
 [Unit]
 Description=Sensora v3 sensors
 After=network-online.target
-Wants=network-online.target
+Wants=network-online.target sensora-v3-addresses.timer
 
 [Service]
 User=sensora

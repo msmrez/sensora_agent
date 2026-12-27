@@ -35,6 +35,12 @@ def serve(host: str, port: int, get, post) -> ThreadingHTTPServer:
                 return self._send(400, {"error": f"Send one JSON object of {LARGEST_REQUEST:,} bytes at most."})
             self._send(*post(self.path, body))
 
+        def do_OPTIONS(self):  # a page on another site asks this before it sends an order
+            self.send_response(204)
+            for name, value in (("Origin", "*"), ("Methods", "GET, POST"), ("Headers", "Content-Type")):
+                self.send_header(f"Access-Control-Allow-{name}", value)
+            self.end_headers()
+
         def _send(self, status: int, body: dict):
             data = json.dumps(body).encode()
             self.send_response(status)

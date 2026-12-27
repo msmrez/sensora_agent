@@ -669,3 +669,16 @@ def test_check_command_remembers_the_owner(full_store, sensor, wallet, tmp_path,
     with pytest.raises(Refused, match="may have been stolen"):
         program.check(args)
     web.shutdown()
+
+
+def test_a_database_from_the_first_trial_version_still_opens(tmp_path, sensor):
+    import sqlite3
+    file = str(tmp_path / "old.db")
+    old = sqlite3.connect(file)
+    old.executescript("""CREATE TABLE readings (time INTEGER PRIMARY KEY, item TEXT NOT NULL, salt TEXT NOT NULL);
+        CREATE TABLE hours (start INTEGER PRIMARY KEY, document TEXT NOT NULL, fingerprint TEXT NOT NULL, batch_id TEXT);""")
+    old.close()
+    store = Store(file)
+    store.add(proof.reading(START, "pm2_5", {"pm2_5": "7.0"}))
+    assert len(store.close_hours(sensor[0], NOW)) == 1 and store.receipt(START) is None
+    assert Store(file).last_hour()["start"] == START

@@ -102,8 +102,8 @@ def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[
     if advert["last_hour"]["start"] < now - 3 * proof.HOUR:
         warnings.append("The newest signed hour is old.")
     if recorded["with_receipt"] < recorded["signed"]:
-        warnings.append(f"{recorded['signed'] - recorded['with_receipt']} of the last {recorded['signed']} signed hours are "
-                        "not recorded on the blockchain.")
+        warnings.append(f"Signed hours not recorded on the blockchain: {recorded['signed'] - recorded['with_receipt']} of the "
+                        f"last {recorded['signed']}.")
     return {"sensor_id": advert["sensor_id"], "sensor_key": advert["sensor_key"], "address": advert["address"], "direct": direct,
             "pay_to": advert["owner"]["pay_to"], "owners": advert["owners"], "services": advert["services"], "sample": readings,
             "last_hour": advert["last_hour"], "blockchain": recorded, "warnings": warnings}

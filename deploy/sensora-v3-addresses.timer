@@ -1,0 +1,9 @@
+# Runs only while sensora-v3.service runs.
+[Unit]
+Description=Check the Sensora v3 addresses every minute
+PartOf=sensora-v3.service
+
+[Timer]
+OnActiveSec=60
+OnUnitInactiveSec=60
+AccuracySec=10

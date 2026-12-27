@@ -1,0 +1,8 @@
+# Puts the sensors' addresses back if something, such as a restart of systemd-networkd, took them off.
+[Unit]
+Description=Keep the Sensora v3 addresses in place
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/systemctl is-active --quiet sensora-v3.service
+ExecStart=/opt/sensora/sensora-addresses up

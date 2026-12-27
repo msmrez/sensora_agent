@@ -8,7 +8,7 @@ It needs Ubuntu 24.04 or Debian 12, and an IPv6 /64 that belongs to the server.
 
 | Step | What it adds |
 |---|---|
-| `install` | the user `sensora`; the folders `/opt/sensora`, `/etc/sensora` and `/var/lib/sensora`; the file `/etc/systemd/system/sensora-v3.service`; Ubuntu's own package `python3-cryptography`, only if it is missing |
+| `install` | the user `sensora`; the folders `/opt/sensora`, `/etc/sensora` and `/var/lib/sensora`; three small files in `/etc/systemd/system` (`sensora-v3.service`, and a timer that puts an address back within a minute if the network service drops it); Ubuntu's own package `python3-cryptography`, only if it is missing |
 | `add` | a key in `/var/lib/sensora/NAME` and settings in `/etc/sensora`; nothing starts |
 | `start` | the service `sensora-v3`, also after a restart of the server; one extra IPv6 address per sensor on the network interface while it runs |
 | you, by hand | one firewall rule per sensor, which `start` prints and does not run |
@@ -54,4 +54,6 @@ sudo deploy/sensora-server remove garden
 
 `remove` keeps the key and readings. To record hourly proofs, put `TIMESTAMPED_API_KEY=...` in `/etc/sensora/timestamped.env`, readable by root only, and restart the service. Records are permanent and use the account's allowance.
 
-To take everything off: remove each sensor, then delete the service file, the three folders and the user. Deleting `/var/lib/sensora` deletes the sensors' keys for good.
+To update, get the new code and run `install` again. It restarts the sensors and keeps their keys, settings and readings.
+
+To take everything off: `sudo deploy/sensora-server uninstall`. It keeps the keys and readings unless you add `--delete-keys`, which can't be undone.
