@@ -18,6 +18,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS sales (txid TEXT NOT NULL, memo TEXT NOT NULL, sats INTEGER NOT NULL,
                                               time INTEGER NOT NULL, PRIMARY KEY (txid, memo));
         """)
+        if "receipt" not in [row[1] for row in self.db.execute("PRAGMA table_info(hours)")]:
+            self.db.execute("ALTER TABLE hours ADD COLUMN receipt TEXT")
 
     def add(self, item: dict) -> None:
         start = item["time"] - item["time"] % proof.HOUR
@@ -47,7 +49,7 @@ class Store:
             hour = proof.hour_document(sensor, start, [proof.leaf(*row) for row in self.rows(start)], previous)
             previous = proof.fingerprint(hour)
             with self.writing, self.db:
-                self.db.execute("INSERT INTO hours VALUES (?, ?, ?, NULL)", (start, json.dumps(hour), previous))
+                self.db.execute("INSERT INTO hours (start, document, fingerprint) VALUES (?, ?, ?)", (start, json.dumps(hour), previous))
             closed.append(hour)
         return closed
 
@@ -61,6 +63,32 @@ class Store:
     def recorded(self, start: int, batch_id: str) -> None:
         with self.writing, self.db:
             self.db.execute("UPDATE hours SET batch_id = ? WHERE start = ?", (batch_id, start))
+
+    def waiting(self) -> list[tuple[int, str]]:
+        """Hours that were sent, but whose receipt names no transaction yet."""
+        return self.db.execute("""SELECT start, batch_id FROM hours WHERE batch_id IS NOT NULL AND
+            (receipt IS NULL OR json_extract(receipt, '$.anchor.txid') IS NULL) ORDER BY start""").fetchall()
+
+    def add_receipt(self, start: int, receipt: dict) -> None:
+        with self.writing, self.db:
+            self.db.execute("UPDATE hours SET receipt = ? WHERE start = ?", (json.dumps(receipt), start))
+
+    def receipt(self, start: int) -> dict | None:
+        """Only once it names a transaction: before that it proves nothing."""
+        row = self.db.execute("SELECT receipt FROM hours WHERE start = ?", (start,)).fetchone()
+        found = json.loads(row[0]) if row and row[0] else None
+        return found if found and found["anchor"].get("txid") else None
+
+    def last_hour(self) -> dict | None:
+        row = self.db.execute("SELECT start, fingerprint FROM hours ORDER BY start DESC").fetchone()
+        return {"start": row[0], "fingerprint": row[1]} if row else None
+
+    def sample_hour(self, now: int) -> dict | None:
+        """The newest hour that is a week old. A younger sensor always gives its first hour, so that asking again and
+        again does not add up to a free copy of the record."""
+        row = (self.db.execute("SELECT document FROM hours WHERE start <= ? ORDER BY start DESC", (now - 7 * 86400,)).fetchone()
+               or self.db.execute("SELECT document FROM hours ORDER BY start").fetchone())
+        return json.loads(row[0]) if row else None
 
     def closed(self, start: int, end: int) -> list[dict]:
         """The signed hours from start up to end, oldest first."""

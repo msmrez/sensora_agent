@@ -6,12 +6,13 @@ It needs Python 3.10 or newer and one package, `cryptography`.
 
 ## What it does
 
-- **The address comes from the key.** A sensor makes its own key, and its IPv6 address is worked out from that key with RFC 3972. Anyone can check that the sensor at an address holds the key. When the sensor changes network, the address changes and the key, its identity, stays.
-- **The wallet is somewhere else.** The seller signs once, on their own computer, that the sensor is theirs and where payments go. Someone who steals the sensor cannot change where payments go. The seller can also sign a withdrawal.
+- **The address comes from the key.** A sensor makes its own key, and its IPv6 address is worked out from that key with RFC 3972. Anyone can check that the sensor at an address holds the key. When the sensor changes network, the address changes and the key stays.
+- **The identity is the sensor's first key and its first owner together.** A thief who takes the sensor can only make a new identity with no history. The owner can sell a sensor, or replace a lost or stolen key, by signing the change, and the history stays. An owner who loses the wallet key can't change the owner any more.
+- **The wallet is somewhere else.** The seller signs once, on their own computer, that the sensor is theirs and where payments go. The seller can also sign a withdrawal, which stops sales until they sign again.
 - **Readings are signed and hard to guess.** Every reading gets a random salt. Each hour the sensor signs one document over all its readings, linked to the hour before.
-- **One proof an hour, if you want it.** With a Timestamped key set, the hour's fingerprint is recorded on the BSV blockchain. The fingerprint is all that leaves the sensor. Without the key nothing is sent.
-- **Buyers check before paying.** `check` tests the advert, the owner, the address and a free sample. It answers in JSON, so a program or an AI agent can use it.
-
+- **One proof an hour, if you want it.** With a Timestamped key set, the hour's fingerprint is recorded on the BSV blockchain. The fingerprint is all that leaves the sensor. Without the key nothing is sent. Buyers get the receipt with the data, and a warning for every hour that has none.
+- **Buyers check before paying.** `check` tests the advert, the owners, the address, a free sample and the receipts. The sensor also signs a fresh random number, so a copy of old answers doesn't pass. It answers in JSON, so a program or an AI agent can use it, and it remembers the owners of sensors you checked before.
+- **Little is given away.** The free sample is at least a week old. Bought readings are sealed for the buyer, so nobody on the way can read them. The area in an advert is about 5 km wide unless the seller sets `exact_area`.
 - **It sells to people and programs in the same way.** A buyer asks for some hours, days or up to a month, gets a signed price, pays the owner directly from their own wallet, and collects the readings. No account, and no key of the owner on the sensor.
 
 ## Buying
@@ -25,8 +26,21 @@ The payment is one ordinary BSV transaction with two outputs: the price to the a
 
 - A payment counts for one quote, and only the buyer who asked for the quote can collect.
 - The buyer's side refuses a quote that pays anyone but the owner, or goes over the buyer's limit, and checks that the delivery is exactly what was quoted.
-- A payment over 1,000 satoshis must be in a block before the sensor delivers.
+- A payment over 1,000,000 satoshis (`wait_for_block_over_sats`) must be in a block before the sensor delivers.
 - Selling is off until the settings name `price_sats_per_reading`.
+
+## Owning a sensor
+
+All three run on the owner's own computer and ask for the wallet key. They don't show or save it.
+
+```
+python -m sensora_core own SENSOR_KEY > owner.json
+python -m sensora_core change owner.json --new-sensor-key KEY > owner-2.json     # a lost or stolen sensor key
+python -m sensora_core change owner.json --new-wallet-key KEY > owner-2.json     # sold
+python -m sensora_core withdraw owner.json > withdrawal.json                     # stop sales; send it to the indexer
+```
+
+Keep the newest owner file. A replaced sensor needs it, and so does the next change.
 
 ## Try it on one computer
 
@@ -55,11 +69,13 @@ To be found by buyers, name the indexers in the settings, for example `"indexers
 - Refunds: a buyer who has paid relies on the sensor to deliver. Keep orders small with a sensor you don't know.
 - Selling has been tested with made-up transactions only.
 - The seller's withdrawals go to an indexer (`POST /v3/withdrawals`); no command sends them yet.
+- Signing inside a wallet app. For now the owner types the wallet key into the command.
+- Prices in dollars. For now they are in satoshis per reading.
 - An address holds for one network. After a network change the settings need the new prefix.
 
 ## What a check does not show
 
-That the sensor measures correctly, where it stands, or that nothing was left out before an hour was signed. Whether a fingerprint is on the blockchain is checked with the Timestamped receipt, not here.
+That the sensor measures correctly, where it stands, or that nothing was left out before an hour was signed. `simulated` is what the seller says, not something a buyer can test. For receipts, the check is that the transaction carries the hour's hash and is in a block; Timestamped's own verifier checks the block itself.
 
 ## Keep the address plain
 

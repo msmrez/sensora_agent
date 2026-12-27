@@ -27,35 +27,46 @@ def _source(config: dict):
     return sources.HttpJson(config["url"], config["kind"], config["fields"], config.get("decimals", 1))
 
 
+def _owners(path: str) -> list[dict]:
+    """The owner chain in a file: one statement, or a list of them."""
+    found = json.loads(Path(path).read_text())
+    return found if isinstance(found, list) else [found]
+
+
 class Sensor:
     """One sensor: its key, its settings, its record and its own web address."""
 
     def __init__(self, config_file: Path, folder: Path, host: str | None = None):
-        config = json.loads(config_file.read_text())
-        self.key, modifier = _state(folder)
-        owner = json.loads(Path(config["owner_statement"]).read_text())
+        self.config = config = json.loads(config_file.read_text())
+        self.key, self.modifier = _state(folder)
+        self.owners = _owners(config["owner_statement"])
         self.every, self.source = config["every_seconds"], _source(config["source"])
         self.store = Store(str(folder / "sensora_v3.db"))
-        service = {"kind": self.source.kind, "every_seconds": self.every, "simulated": self.source.simulated}
+        self.service = {"kind": self.source.kind, "every_seconds": self.every, "simulated": self.source.simulated}
         price, seller = config.get("price_sats_per_reading"), None
         if price is not None:
-            seller = selling.Seller(self.key, self.store, documents.check_owner(owner)["pay_to"], price)
-            service["price_sats_per_reading"] = price
-        advert = documents.advert(self.key, owner, config["prefix"], modifier, config["port"], [service],
-                                  int(time.time()), config.get("area"))
-        documents.check_advert(advert, int(time.time()))
-        self.web = server.make_server(host or advert["address"], config["port"], advert, self.store, seller)
-        self.advert, self.indexers, self.announced = advert, config.get("indexers", []), 0
+            seller = selling.Seller(self.key, self.store, documents.check_owners(self.owners)["pay_to"], price,
+                                    unconfirmed_limit=config.get("wait_for_block_over_sats", selling.UNCONFIRMED_LIMIT))
+            self.service["price_sats_per_reading"] = price
+        now = int(time.time())
+        advert = self._advert(now)
+        documents.check_advert(advert, now)
+        self.shop, self.indexers, self.announced = server.Shop(self.key, self.store, advert, seller), config.get("indexers", []), 0
+        self.web = server.make_server(host or advert["address"], config["port"], self.shop)
         self.place = f"[{advert['address']}]:{config['port']}"
 
+    def _advert(self, now: int) -> dict:
+        return documents.advert(self.key, self.owners, self.config["prefix"], self.modifier, self.config["port"], [self.service],
+                                now, self.config.get("area"), bool(self.config.get("exact_area")))
+
     def announce(self, now: int) -> None:
-        """Sends the advert to the indexers in the settings, once an hour, so that buyers can find this sensor."""
+        """Once an hour: signs a new advert, and sends it to the indexers in the settings so that buyers can find it."""
         if now - self.announced < 3600:
             return
-        self.announced = now
+        self.announced, self.shop.advert = now, self._advert(now)
         for url in self.indexers:
             try:
-                buyer.post(url, "/v3/adverts", self.advert)
+                buyer.post(url, "/v3/adverts", self.shop.advert)
             except (OSError, ValueError) as error:
                 print(f"{self.place}: not listed at {url}: {error}", file=sys.stderr, flush=True)
 
@@ -116,9 +127,33 @@ def ask_quote(args) -> dict:
     return pay
 
 
-def collect(args) -> list[dict]:
+def collect(args) -> dict:
     quote, key = json.loads(Path(args.quote_file).read_text()), Key.load_or_create(args.buyer_key)
-    return selling.collect_all(lambda path, body: buyer.post(args.url, path, body), quote, selling.claim(key, quote, args.txid))
+    return selling.collect_all(lambda path, body: buyer.post(args.url, path, body), key, quote, args.txid)
+
+
+def check(args) -> dict:
+    """Remembers each sensor's owners, so that a thief is noticed the next time."""
+    file = Path(args.known)
+    known = json.loads(file.read_text()) if file.exists() else {}
+    found = buyer.check_sensor(args.url)
+    if found["sensor_id"] in known:
+        documents.check_advert(buyer._get(f"{args.url.rstrip('/')}/v3/advert"), int(time.time()), known=known[found["sensor_id"]])
+    elif any(doc["sensor_key"] == found["sensor_key"] for owners in known.values() for doc in owners):
+        raise documents.Refused("you know this sensor under another owner; it may have been stolen")
+    file.write_text(json.dumps({**known, found["sensor_id"]: found["owners"]}))
+    return {name: value for name, value in found.items() if name != "owners"}
+
+
+def sign_ownership(args) -> list[dict] | dict:
+    wallet, now = Key.from_wif(getpass.getpass("Present owner's wallet key (WIF), not shown and not saved: ")), int(time.time())
+    if args.command == "own":
+        return [documents.owner_statement(wallet, args.sensor_key, now)]
+    if args.command == "withdraw":
+        return documents.withdrawal(wallet, _owners(args.owners), now)
+    if not (args.new_sensor_key or args.new_wallet_key):
+        raise documents.Refused("name a new sensor key, a new wallet key, or both")
+    return documents.change_owner(wallet, _owners(args.owners), now, args.new_wallet_key, args.new_sensor_key)
 
 
 def main() -> None:
@@ -128,17 +163,23 @@ def main() -> None:
     commands.add_parser("key", help="on the sensor: make its key if there is none, and show the public part")
     show = commands.add_parser("address", help="on the sensor: its address in a network")
     show.add_argument("prefix", help="the network, such as 2001:db8:1:2::/64")
-    for name, text in (("own", "sign that a sensor is yours"), ("withdraw", "sign that a sensor must not be sold")):
-        own = commands.add_parser(name, help=f"on the seller's own computer, never on the sensor: {text}")
-        own.add_argument("sensor_key")
+    where = "on the owner's own computer, never on the sensor: "
+    own = commands.add_parser("own", help=where + "sign that a new sensor is yours")
+    own.add_argument("sensor_key")
+    change = commands.add_parser("change", help=where + "sell a sensor, or replace its lost or stolen key")
+    change.add_argument("owners", help="the file that `own` or `change` made")
+    change.add_argument("--new-sensor-key")
+    change.add_argument("--new-wallet-key", help="the public key of the new owner's wallet")
+    commands.add_parser("withdraw", help=where + "sign that a sensor must not be sold").add_argument("owners")
     start = commands.add_parser("run", help="on the sensor: read, sign, record and answer")
     start.add_argument("config")
     start.add_argument("--host", help="listen here instead of on the key-based address (for trying things out)")
     several = commands.add_parser("serve", help="on a server: run every sensor in a folder of settings, in one process")
     several.add_argument("configs")
     several.add_argument("data")
-    check = commands.add_parser("check", help="as a buyer: test a sensor and its free sample")
-    check.add_argument("url", help="http://[address]:port")
+    test = commands.add_parser("check", help="as a buyer: test a sensor and its free sample")
+    test.add_argument("url", help="http://[address]:port")
+    test.add_argument("--known", default="known_sensors.json", help="where the owners of sensors you checked are kept")
     ask = commands.add_parser("quote", help="as a buyer: ask the price of some hours or days. Pays nothing")
     ask.add_argument("url")
     ask.add_argument("start", help="2027-01-31 or 2027-01-31T14 (UTC)")
@@ -158,17 +199,18 @@ def main() -> None:
     elif args.command == "address":
         key, modifier = _state(Path(args.folder))
         print(address.make(args.prefix, modifier, public_der(key.public)))
-    elif args.command in ("own", "withdraw"):
-        wallet = Key.from_wif(getpass.getpass("Wallet key (WIF), not shown and not saved: "))
-        sign = documents.owner_statement if args.command == "own" else documents.withdrawal
-        print(json.dumps(sign(wallet, args.sensor_key, int(time.time())), indent=2))
+    elif args.command in ("own", "change", "withdraw"):
+        try:
+            print(json.dumps(sign_ownership(args), indent=2))
+        except ValueError as reason:
+            sys.exit(f"Not signed: {reason}")
     elif args.command == "run":
         Sensor(Path(args.config), Path(args.folder), args.host).start()
         threading.Event().wait()
     elif args.command == "serve":
         serve(Path(args.configs), Path(args.data))
     else:
-        act = {"check": lambda: buyer.check_sensor(args.url), "quote": lambda: ask_quote(args), "collect": lambda: collect(args)}
+        act = {"check": lambda: check(args), "quote": lambda: ask_quote(args), "collect": lambda: collect(args)}
         try:
             print(json.dumps(act[args.command](), indent=2, ensure_ascii=False))
         except documents.Refused as reason:

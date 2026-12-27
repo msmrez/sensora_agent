@@ -73,6 +73,9 @@ class Key:
         r, s = utils.decode_dss_signature(self._private.sign(_message(kind, doc), _ECDSA))
         return utils.encode_dss_signature(r, min(s, ORDER - s)).hex()  # low s, as BSV libraries expect
 
+    def exchange(self, public_hex: str) -> bytes:
+        return self._private.exchange(ec.ECDH(), _public(public_hex))
+
 
 def verify(public_hex: str, kind: str, doc: dict, signature: str) -> bool:
     try:

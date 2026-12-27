@@ -1,16 +1,26 @@
-"""What the seller and the sensor sign.
+"""What the owner and the sensor sign.
 
-owner     the seller's wallet: "this sensor key is mine, pay me at this address"
-withdraw  the seller's wallet: "stop selling this sensor" (stolen, sold or broken)
-advert    the sensor: "I am at this address, I offer this, my owner is ..."
+owner     the first owner's wallet: "this sensor key is mine, pay me at this address"
+change    the present owner's wallet: "from now on this sensor key, this wallet and this address" (sold, or key replaced)
+withdraw  the present owner's wallet: "stop selling this sensor" (stolen or broken)
+advert    the sensor: "I am at this address, I offer this, and this is my chain of owners"
+live      the sensor, for one caller: "I am here now", with the caller's own random number in it
 
-The wallet key never goes on the sensor. A thief who takes the sensor gets no earnings and cannot change where
-payments go, because the payment address is inside the statement that the wallet signed.
+A sensor's identity is made from its first key and its first owner's wallet key together. Someone who steals a sensor
+has its key but not the wallet's, so they can only make a new identity, with no history. They cannot take over this one:
+every later owner, wallet or sensor key needs the signature of the owner before.
+
+The wallet key never goes on the sensor. If the owner loses the wallet key, nobody can change the owner any more.
 """
 from . import address
+from .encoding import canonical, sha256
 from .keys import Key, bsv_address, public_der, verify
 
 VERSION = 3
+CLOCK_SLACK = 600
+ADVERT_LIFE = 86400      # seconds; a sensor signs a new advert every hour
+LIVE_LIFE = 600
+MOST_OWNERS = 100
 
 
 class Refused(ValueError):
@@ -30,41 +40,101 @@ def _open(doc: dict, kind: str, signer_field: str) -> dict:
     return body
 
 
+def _fresh(body: dict, now: int, life: int | None, name: str) -> None:
+    if type(body.get("time")) is not int or body["time"] > now + CLOCK_SLACK:
+        raise Refused(f"the {name} is dated in the future")
+    if life is not None and body["time"] < now - life:
+        raise Refused(f"the {name} is out of date")
+
+
+# --- who owns the sensor ------------------------------------------------------
+
 def owner_statement(wallet: Key, sensor_public: str, now: int) -> dict:
+    """The first statement about a sensor. An owner chain is a list that starts with one."""
     return _signed(wallet, "owner", {"v": VERSION, "type": "owner", "wallet_key": wallet.public,
                                      "sensor_key": sensor_public, "pay_to": bsv_address(wallet.public), "time": now})
 
 
-def withdrawal(wallet: Key, sensor_public: str, now: int) -> dict:
-    return _signed(wallet, "withdraw", {"v": VERSION, "type": "withdraw", "wallet_key": wallet.public,
-                                        "sensor_key": sensor_public, "time": now})
+def change_owner(wallet: Key, owners: list[dict], now: int, new_wallet_public: str | None = None,
+                 new_sensor_public: str | None = None) -> list[dict]:
+    """The longer chain. `wallet` is the present owner's. Use it to sell a sensor, or to replace its key."""
+    present = check_owners(owners)
+    if present["wallet_key"] != wallet.public:
+        raise Refused("this is not the present owner's wallet")
+    wallet_key = new_wallet_public or wallet.public
+    return owners + [_signed(wallet, "change", {
+        "v": VERSION, "type": "change", "previous": _hash(owners[-1]), "signed_by": wallet.public, "wallet_key": wallet_key,
+        "sensor_key": new_sensor_public or present["sensor_key"], "pay_to": bsv_address(wallet_key), "time": now})]
 
 
-def check_owner(statement: dict) -> dict:
-    body = _open(statement, "owner", "wallet_key")
-    if body["pay_to"] != bsv_address(body["wallet_key"]):
-        raise Refused("the payment address does not belong to the wallet that signed")
-    return body
+def _hash(doc: dict) -> str:
+    return sha256(canonical(doc)).hex()
 
 
-def advert(sensor: Key, owner: dict, prefix: str, modifier: bytes, port: int, services: list[dict], now: int,
-           area: str | None = None, collisions: int = 0) -> dict:
-    """`area` is a geohash, cut to 4 characters (20 to 40 km): an advert can end up public for good."""
+def check_owners(owners: list[dict]) -> dict:
+    """The sensor's identity and its present owner: sensor_id, sensor_key, wallet_key, pay_to, since."""
+    if not isinstance(owners, list) or not 0 < len(owners) <= MOST_OWNERS:
+        raise Refused("the owner chain is not in the right form")
+    try:
+        present = _open(owners[0], "owner", "wallet_key")
+        identity = sha256(b"sensora/3/id\n", bytes.fromhex(present["wallet_key"]), bytes.fromhex(present["sensor_key"])).hex()
+        for before, doc in zip(owners, owners[1:]):
+            wallet_key, present = present["wallet_key"], _open(doc, "change", "signed_by")
+            if present["signed_by"] != wallet_key or present["previous"] != _hash(before):
+                raise Refused("a change of owner was not signed by the owner before")
+        if any(bsv_address(doc["wallet_key"]) != doc["pay_to"] for doc in owners):
+            raise Refused("the payment address does not belong to the owner's wallet")
+        return {"sensor_id": identity, "since": present["time"],
+                **{name: present[name] for name in ("sensor_key", "wallet_key", "pay_to")}}
+    except (KeyError, TypeError, AttributeError):
+        raise Refused("the owner chain is not in the right form") from None
+
+
+def continues(owners: list[dict], known: list[dict]) -> bool:
+    """Whether `owners` is `known`, or `known` with later changes. An owner who signs the first statement twice makes two
+    documents that say the same, so the first one counts by its keys."""
+    return (len(owners) >= len(known) and owners[1:len(known)] == known[1:]
+            and all(owners[0][name] == known[0][name] for name in ("wallet_key", "sensor_key")))
+
+
+def withdrawal(wallet: Key, owners: list[dict], now: int) -> dict:
+    return _signed(wallet, "withdraw", {"v": VERSION, "type": "withdraw", "wallet_key": wallet.public, "owners": owners,
+                                        "time": now})
+
+
+def withdrawn(owners: list[dict], items: list[dict]) -> bool:
+    """Whether a present or later owner has withdrawn the sensor. A newer change by the owner brings it back."""
+    for item in items:
+        try:
+            body = _open(item, "withdraw", "wallet_key")
+            if check_owners(body["owners"])["wallet_key"] == body["wallet_key"] and continues(body["owners"], owners):
+                return True
+        except (KeyError, TypeError, Refused):
+            continue  # anyone can send a false withdrawal
+    return False
+
+
+# --- what the sensor says -----------------------------------------------------
+
+def advert(sensor: Key, owners: list[dict], prefix: str, modifier: bytes, port: int, services: list[dict], now: int,
+           area: str | None = None, exact_area: bool = False, collisions: int = 0) -> dict:
+    """`area` is a geohash. It is cut to 5 characters (about 5 km) unless the seller asks for the exact one."""
     return _signed(sensor, "advert", {
         "v": VERSION, "type": "advert", "sensor_key": sensor.public,
         "address": address.make(prefix, modifier, public_der(sensor.public), collisions),
         "modifier": modifier.hex(), "collisions": collisions, "port": port,
-        "area": area[:4] if area else None, "services": services, "owner": owner, "time": now})
+        "area": (area[:9] if exact_area else area[:5]) if area else None, "services": services, "owners": owners, "time": now})
 
 
-CLOCK_SLACK = 600
+def check_advert(doc: dict, now: int, withdrawals: list[dict] = (), known: list[dict] | None = None,
+                 life: int | None = ADVERT_LIFE) -> dict:
+    """Everything a buyer or an indexer can test offline. Returns the advert with `sensor_id` and `owner` added.
 
-
-def check_advert(doc: dict, now: int, withdrawals: list[dict] = ()) -> dict:
-    """Everything a buyer or an indexer can test offline. Returns the advert, or raises Refused."""
+    `known` is the owner chain seen before for this sensor. With it, an old or a rival chain is refused, so a returning
+    buyer notices a thief who uses a replaced key.
+    """
     body = _open(doc, "advert", "sensor_key")
-    if type(body.get("time")) is not int or body["time"] > now + CLOCK_SLACK:
-        raise Refused("the advert is dated in the future")  # it would beat every later advert in `newest`
+    _fresh(body, now, life, "advert")
     try:
         belongs = address.check(body["address"], bytes.fromhex(body["modifier"]), public_der(body["sensor_key"]),
                                 body["collisions"])
@@ -72,25 +142,39 @@ def check_advert(doc: dict, now: int, withdrawals: list[dict] = ()) -> dict:
         belongs = False
     if not belongs:
         raise Refused("the IPv6 address was not made from the sensor's key")
-    owner = check_owner(body.get("owner"))
+    owner = check_owners(body.get("owners"))
     if owner["sensor_key"] != body["sensor_key"]:
-        raise Refused("the owner's statement is about another sensor")
-    for item in withdrawals:
-        try:
-            gone = _open(item, "withdraw", "wallet_key")
-        except Refused:
-            continue  # anyone can send a false withdrawal; only the owner's counts
-        if (gone["sensor_key"] == body["sensor_key"] and gone["wallet_key"] == owner["wallet_key"]
-                and gone["time"] >= owner["time"]):
-            raise Refused("the owner has withdrawn this sensor")
-    return body
+        raise Refused("the owner's statement is about another sensor key")
+    if known is not None and not continues(body["owners"], known):
+        raise Refused("the owner is not the one known before, and the known owner did not sign the change")
+    if withdrawn(body["owners"], withdrawals):
+        raise Refused("the owner has withdrawn this sensor")
+    return {**body, "sensor_id": owner["sensor_id"], "owner": owner}
 
 
 def newest(adverts: list[dict]) -> dict[str, dict]:
-    """The current advert of each sensor. The key is the identity, so a new address keeps the sensor's history."""
+    """The current advert of each sensor, by identity. `adverts` are checked ones, in the order they were seen."""
     current: dict[str, dict] = {}
     for doc in adverts:
-        known = current.get(doc["sensor_key"])
-        if known is None or doc["time"] > known["time"]:
-            current[doc["sensor_key"]] = doc
+        known = current.get(doc["sensor_id"])
+        if known is None:
+            current[doc["sensor_id"]] = doc
+        elif continues(doc["owners"], known["owners"]) and (
+                len(doc["owners"]) > len(known["owners"]) or doc["time"] > known["time"]):
+            current[doc["sensor_id"]] = doc
     return current
+
+
+def live(sensor: Key, address_: str, nonce: str, last_hour: dict | None, now: int) -> dict:
+    """`last_hour` is {"start", "fingerprint"} of the newest signed hour."""
+    return _signed(sensor, "live", {"v": VERSION, "type": "live", "sensor_key": sensor.public, "address": address_,
+                                    "nonce": nonce, "last_hour": last_hour, "time": now})
+
+
+def check_live(doc: dict, advert_: dict, nonce: str, now: int) -> dict:
+    """Shows that whoever answers holds the sensor's key now, so a copy of old answers does not pass."""
+    body = _open(doc, "live", "sensor_key")
+    if body["sensor_key"] != advert_["sensor_key"] or body.get("nonce") != nonce or body.get("address") != advert_["address"]:
+        raise Refused("whoever answered does not hold the sensor's key")
+    _fresh(body, now, LIVE_LIFE, "answer")
+    return body

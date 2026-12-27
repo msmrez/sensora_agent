@@ -1,12 +1,13 @@
 """What a buyer, a person's app or an AI agent, tests before paying."""
 import ipaddress
 import json
+import os
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import documents, proof
+from . import documents, payments, proof, receipts
 from .documents import Refused
 
 
@@ -56,19 +57,26 @@ def post(base: str, path: str, body: dict) -> dict:
         raise Refused(f"the sensor answered {error.code}: {reason}") from None
 
 
-def check_advert(base: str, get=_get, now: int | None = None, withdrawals: list[dict] = ()) -> dict:
-    return documents.check_advert(get(f"{base.rstrip('/')}/v3/advert"), int(now or time.time()), withdrawals)
+def check_advert(base: str, get=_get, now: int | None = None, withdrawals: list[dict] = (), known=None) -> dict:
+    """The advert, once whoever answers has shown that it holds the sensor's key."""
+    base, now, nonce = base.rstrip("/"), int(now or time.time()), os.urandom(16).hex()
+    advert = documents.check_advert(get(f"{base}/v3/advert"), now, withdrawals, known)
+    try:
+        answer = get(f"{base}/v3/live?nonce={nonce}")
+    except urllib.error.HTTPError:
+        raise Refused("whoever answered does not show that it holds the sensor's key") from None
+    return {**advert, "last_hour": documents.check_live(answer, advert, nonce, now)["last_hour"]}
 
 
-def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[dict] = ()) -> dict:
-    """Asks the sensor at `base` (http://[address]:port) for its advert and a sample and tests both.
+def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[dict] = (), known: list[dict] | None = None,
+                 look_up=payments.look_up) -> dict:
+    """Asks the sensor at `base` (http://[address]:port) for all it gives for free, and tests it.
 
-    Not tested here: that the sample's fingerprint is on the blockchain (use Timestamped's checking tool with its
-    receipt), that the sensor measures correctly, and where it stands.
+    `known` is the owner chain from an earlier check. Not tested here: that the sensor measures correctly, and where it stands.
     """
-    base = base.rstrip("/")
-    advert = check_advert(base, get, now, withdrawals)
-    host = urllib.parse.urlsplit(base).hostname
+    base, now = base.rstrip("/"), int(now or time.time())
+    advert = check_advert(base, get, now, withdrawals, known)
+    host, warnings = urllib.parse.urlsplit(base).hostname, []
     try:
         direct = ipaddress.ip_address(host) == ipaddress.ip_address(advert["address"])
     except ValueError:
@@ -79,9 +87,45 @@ def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[
         if error.code == 404:
             raise Refused("it has no signed sample yet; a new sensor has one after its first full hour") from None
         raise
-    readings, fingerprint = proof.check_bundle(sample, advert["sensor_key"])
+    readings, _ = proof.check_bundle(sample, advert["sensor_key"])
     if not readings:
         raise Refused("the sensor sent no sample")
-    return {"sensor_key": advert["sensor_key"], "address": advert["address"], "direct": direct,
-            "pay_to": advert["owner"]["pay_to"], "services": advert["services"], "sample": readings,
-            "fingerprint": fingerprint}
+    recorded = check_hours(get(f"{base}/v3/hours"), advert, look_up)
+    if any(service.get("simulated") for service in advert["services"]):
+        warnings.append("The seller says these readings are made up.")
+    if not direct:
+        warnings.append("You reached the sensor at another address than its own, such as a gateway.")
+    if advert["last_hour"]["start"] < now - 3 * proof.HOUR:
+        warnings.append("The newest signed hour is old.")
+    if recorded["with_receipt"] < recorded["signed"]:
+        warnings.append(f"{recorded['signed'] - recorded['with_receipt']} of the last {recorded['signed']} signed hours are "
+                        "not recorded on the blockchain.")
+    return {"sensor_id": advert["sensor_id"], "sensor_key": advert["sensor_key"], "address": advert["address"], "direct": direct,
+            "pay_to": advert["owner"]["pay_to"], "owners": advert["owners"], "services": advert["services"], "sample": readings,
+            "last_hour": advert["last_hour"], "blockchain": recorded, "warnings": warnings}
+
+
+def check_hours(answer: dict, advert: dict, look_up=payments.look_up) -> dict:
+    """Checks the signed hours and their receipts offline, and looks up the newest receipt's transaction."""
+    try:
+        hours, slips = answer["hours"], answer["receipts"]
+        if not hours or len(hours) != len(slips) or len(hours) > 1000:
+            raise Refused("the list of signed hours is not in the right form")
+        newest_receipt, found = None, {}
+        for hour, slip in zip(hours, slips):
+            body = documents._open(hour, "hour", "sensor_key")
+            if body["sensor_key"] != advert["sensor_key"] or body["start"] in found:
+                raise Refused("a signed hour is from another sensor, or is there twice")
+            found[body["start"]] = proof.fingerprint(hour)
+            if slip is not None:
+                receipts.check(slip, found[body["start"]])
+                newest_receipt = max(newest_receipt or (0,), (body["start"], slip), key=lambda pair: pair[0])
+        if found.get(advert["last_hour"]["start"]) != advert["last_hour"]["fingerprint"]:
+            raise Refused("the sensor gives two versions of its newest hour")
+    except (KeyError, TypeError):
+        raise Refused("the list of signed hours is not in the right form") from None
+    state = receipts.MISSING
+    if newest_receipt:
+        state = receipts.on_chain(newest_receipt[1], found[newest_receipt[0]], look_up)
+    return {"signed": len(hours), "with_receipt": sum(slip is not None for slip in slips), "newest_receipt": state,
+            "fingerprints": found}
