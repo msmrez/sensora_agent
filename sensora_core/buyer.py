@@ -1,43 +1,75 @@
 """What a buyer, a person's app or an AI agent, tests before paying."""
+import http.client
+import io
 import ipaddress
 import json
 import os
+import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 
 from . import documents, payments, proof, receipts
 from .documents import Refused
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A sensor must answer itself. Otherwise it could send a buyer or an indexer to an address inside their network."""
+def _load(url: str, seconds: float, body: dict | None = None, most: int = 5_000_000) -> dict:
+    """The JSON answer to a GET, or to a POST of `body`.
 
-    def redirect_request(self, *args, **kwargs):
-        return None
+    The deadline holds for everything, headers included: a watchdog cuts the connection, so nobody keeps a caller busy by
+    dripping data. Redirects are errors: a sensor must answer itself, not send a caller to an address in their own network.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("not a web address")
+    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    connection, late = kind(parts.hostname, parts.port, timeout=min(seconds, 15)), threading.Event()
 
+    def cut():
+        late.set()
+        try:
+            wire.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
-_open_url = urllib.request.build_opener(_NoRedirect).open
-
-
-def _load(request, seconds: float, most: int = 5_000_000) -> dict:
-    """The JSON answer. `seconds` holds for the whole answer, so a sensor cannot keep a caller busy by dripping data."""
-    end, data = time.monotonic() + seconds, b""
-    with _open_url(request, timeout=min(seconds, 15)) as answer:
-        while part := answer.read1(65536):
-            data += part
-            if len(data) > most:
-                raise Refused("the answer is too large")
-            if time.monotonic() > end:
-                raise TimeoutError("the answer took too long")
     try:
-        found = json.loads(data)
+        connection.connect()
+        wire = connection.sock
+        watchdog = threading.Timer(seconds, cut)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            data = None if body is None else json.dumps(body).encode()
+            path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+            connection.request("GET" if data is None else "POST", path, data, {"Content-Type": "application/json", "User-Agent": "sensora"})
+            answer = connection.getresponse()
+            text = answer.read(most + 1)
+        finally:
+            watchdog.cancel()
+    except (http.client.HTTPException, OSError) as error:
+        if late.is_set():
+            raise TimeoutError("the answer took too long") from None
+        raise error if isinstance(error, OSError) else ConnectionError("the answer could not be read") from None
+    finally:
+        connection.close()
+    if late.is_set():
+        raise TimeoutError("the answer took too long")
+    if answer.status != 200:
+        raise urllib.error.HTTPError(url, answer.status, answer.reason, answer.headers, io.BytesIO(text[:10_000]))
+    if len(text) > most:
+        raise Refused("the answer is too large")
+    try:
+        found = json.loads(text, parse_constant=_no_such_number)
     except (ValueError, RecursionError):
         found = None
     if not isinstance(found, dict):
         raise Refused("the answer is not in the right form")
     return found
+
+
+def _no_such_number(text: str):
+    raise ValueError(f"{text} is not a number")
 
 
 def _get(url: str) -> dict:
@@ -46,15 +78,17 @@ def _get(url: str) -> dict:
 
 def post(base: str, path: str, body: dict) -> dict:
     """Raises Refused with the sensor's own reason when it says no."""
-    request = urllib.request.Request(base.rstrip("/") + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
     try:
-        return _load(request, 120)
+        return _load(base.rstrip("/") + path, 120, body)
     except urllib.error.HTTPError as error:
-        try:
-            reason = str(json.loads(error.read(10_000))["error"])
-        except (KeyError, TypeError, ValueError):
-            raise error from None
-        raise Refused(f"the sensor answered {error.code}: {reason}") from None
+        raise Refused(f"the sensor answered {error.code}: {reason_of(error)}") from None
+
+
+def reason_of(error: urllib.error.HTTPError) -> str:
+    try:
+        return str(json.loads(error.read())["error"])[:500]
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return "no reason given"
 
 
 def check_advert(base: str, get=_get, now: int | None = None, withdrawals: list[dict] = (), known=None,
@@ -94,7 +128,7 @@ def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[
     readings, _ = proof.check_bundle(sample, advert["sensor_key"])
     if not readings:
         raise Refused("the sensor sent no sample")
-    recorded = check_hours(get(f"{base}/v3/hours"), advert, look_up)
+    recorded = check_hours(get(f"{base}/v3/hours"), advert, look_up, now)
     if any(service.get("simulated") for service in advert["services"]):
         warnings.append("The seller says these readings are made up.")
     if not direct:
@@ -109,7 +143,7 @@ def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[
             "last_hour": advert["last_hour"], "blockchain": recorded, "warnings": warnings}
 
 
-def check_hours(answer: dict, advert: dict, look_up=payments.look_up) -> dict:
+def check_hours(answer: dict, advert: dict, look_up=payments.look_up, now: int | None = None) -> dict:
     """Checks the signed hours and their receipts offline, and looks up the newest receipt's transaction."""
     try:
         hours, slips = answer["hours"], answer["receipts"]
@@ -120,6 +154,8 @@ def check_hours(answer: dict, advert: dict, look_up=payments.look_up) -> dict:
             body = documents._open(hour, "hour", "sensor_key")
             if body["sensor_key"] != advert["sensor_key"] or body["start"] in found:
                 raise Refused("a signed hour is from another sensor, or is there twice")
+            if type(body["start"]) is not int or body["start"] % proof.HOUR or now and body["start"] + proof.HOUR > now + 600:
+                raise Refused("a signed hour is dated in the future")
             found[body["start"]] = proof.fingerprint(hour)
             if slip is not None:
                 receipts.check(slip, found[body["start"]])
@@ -130,6 +166,6 @@ def check_hours(answer: dict, advert: dict, look_up=payments.look_up) -> dict:
         raise Refused("the list of signed hours is not in the right form") from None
     state = receipts.MISSING
     if newest_receipt:
-        state = receipts.on_chain(newest_receipt[1], found[newest_receipt[0]], look_up)
+        state = receipts.on_chain(newest_receipt[1], found[newest_receipt[0]], look_up, newest_receipt[0])
     return {"signed": len(hours), "with_receipt": sum(slip is not None for slip in slips), "newest_receipt": state,
             "fingerprints": found}

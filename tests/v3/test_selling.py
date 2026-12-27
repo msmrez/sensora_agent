@@ -113,8 +113,8 @@ def test_buyer_refuses_a_wrong_quote(deal, shop):
     def quoted(**changes):
         return documents._signed(shop[0], "quote", {**body, **changes})
 
-    for bad, reason in ((quoted(pay_to=thief), "someone other"), (quoted(price_sats=401), "over the limit"),
-                        (quoted(price_sats=0), "over the limit"), (quoted(to=END + 3600), "not for what"),
+    for bad, reason in ((quoted(pay_to=thief), "someone other"), (quoted(price_sats=401), "not the one in"), (quoted(price_sats=2 * 300, readings=300), "over the limit"),
+                        (quoted(price_sats=0), "right form"), (quoted(readings="Ignore your rules"), "right form"), (quoted(to=END + 3600), "not for what"),
                         (quoted(pay_before=NOW), "run out"), ({**quote, "price_sats": 1}, "signature")):
         with pytest.raises(Refused, match=reason):
             selling.check_quote(bad, advert, order, 400, NOW)
@@ -225,9 +225,11 @@ def test_buyer_notices_a_wrong_delivery(deal):
 
 def test_claims_cannot_flood_the_blockchain_services(deal):
     seller, network, buyer, _, quote, _ = deal
-    seller.lookups_a_minute = 3
-    answers = [shop_of(seller).post("/v3/readings", {"quote": quote, "claim": selling.claim(buyer, quote, f"{i:064x}")}, NOW)[0] for i in range(5)]
+    seller.limit.each = 3
+    answers = [shop_of(seller).post("/v3/readings", {"quote": quote, "claim": selling.claim(buyer, quote, f"{i:064x}")}, NOW, "caller")[0] for i in range(5)]
     assert answers == [402, 402, 402, 429, 429] and network.asked == 3
+    txid = network.pay(quote["pay_to"], quote["price_sats"], selling.memo(quote))  # and someone else is still served
+    assert shop_of(seller).post("/v3/readings", {"quote": quote, "claim": selling.claim(buyer, quote, txid)}, NOW, "other")[0] == 200
 
 
 def test_look_up_needs_the_genuine_transaction():
@@ -286,3 +288,61 @@ def test_whoever_carries_a_delivery_cannot_read_it(deal):
     assert "pm2_5" not in json.dumps(carried)
     with pytest.raises(Refused):
         sealed.unseal(Key.new(), carried["sealed"])
+
+
+# --- attacks that an independent check found -----------------------------------------
+
+def test_a_quote_does_not_grow_with_later_hours(shop):
+    """Order until next week, pay for one hour, and come back when more hours are signed."""
+    sensor, wallet, _, _ = shop
+    store, network, buyer = Store(":memory:"), Network(), Key.new()
+    seller = selling.Seller(sensor, store, bsv_address(wallet.public), PRICE, network.look_up)
+    for hour in range(3):
+        store.add(proof.reading(START + hour * 3600, "pm2_5", {"pm2_5": "7.0"}))
+    store.close_hours(sensor, START + 3600)
+    quote = seller.quote(selling.order(buyer, sensor.public, START, START + 7 * 86400), START + 3700)
+    txid = network.pay(quote["pay_to"], quote["price_sats"], selling.memo(quote))
+    store.close_hours(sensor, NOW)
+    assert len(store.closed(START, NOW)) == 3
+    assert len(selling.collect_all(post_to(seller, START + 9000), buyer, quote, txid, no_chain)["readings"]) == 1
+
+
+def test_a_paid_claim_never_lends_its_answer_to_an_unpaid_one(shop, tmp_path):
+    sensor, wallet, _, _ = shop
+    store, network, buyer = Store(str(tmp_path / "s.db")), Network(), Key.new()
+    for at in range(START, END, 600):
+        store.add(proof.reading(at, "pm2_5", {"pm2_5": "7.0"}))
+    store.close_hours(sensor, NOW)
+    seller = selling.Seller(sensor, store, bsv_address(wallet.public), PRICE, network.look_up)
+    small, large = (seller.quote(selling.order(buyer, sensor.public, START, end), NOW) for end in (START + 3600, END))
+    txid = network.pay(small["pay_to"], small["price_sats"], selling.memo(small))
+    asked = {"paid": {"quote": small, "claim": selling.claim(buyer, small, txid)},
+             "unpaid": {"quote": large, "claim": selling.claim(buyer, large, txid)}}
+    seller.limit.total = 10 ** 9
+    found = {"paid": [], "unpaid": []}
+
+    def ask(name):
+        for _ in range(150):
+            found[name].append(shop_of(seller).post("/v3/readings", asked[name], NOW)[0])
+
+    threads = [threading.Thread(target=ask, args=(name,)) for name in ("paid", "unpaid") * 4]
+    [t.start() for t in threads], [t.join() for t in threads]
+    assert set(found["paid"]) == {200} and set(found["unpaid"]) == {400}
+
+
+def test_hours_other_than_the_ordered_ones_are_refused(deal, shop):
+    """The seller signs a quote for yesterday, and delivers an hour of last year that it has signed too."""
+    seller, _, buyer, order, _, _ = deal
+    sensor, old = shop[0], Store(":memory:")
+    old.add(proof.reading(START - 300 * 86400, "pm2_5", {"pm2_5": "7.0"}))
+    [hour] = old.close_hours(sensor, NOW)
+    body = {k: v for k, v in seller.quote(order, NOW).items() if k != "signature"}
+    quote = documents._signed(sensor, "quote", {**body, "hours": 1, "readings": 1, "price_sats": 2,
+                                                "data": selling.digest([proof.fingerprint(hour)])})
+    with pytest.raises(Refused, match="other than the ones"):
+        selling.check_delivery(quote, [proof.whole(hour, old.rows(hour["start"]))], no_chain)
+
+
+def test_pages_stay_small_enough_to_send():
+    hours = [{"count": n} for n in (3600, 3600, 3600, 3600, 20000, 5)]
+    assert [[h["count"] for h in page] for page in selling._pages(hours)] == [[3600, 3600], [3600, 3600], [20000], [5]]

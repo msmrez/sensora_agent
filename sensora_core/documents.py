@@ -2,6 +2,7 @@
 
 owner     the first owner's wallet: "this sensor key is mine, pay me at this address"
 change    the present owner's wallet: "from now on this sensor key, this wallet and this address" (sold, or key replaced)
+accept    the new owner's wallet, when the owner changes: "yes, I take it". Nobody can be named owner without it
 withdraw  the present owner's wallet: "stop selling this sensor" (stolen or broken)
 advert    the sensor: "I am at this address, I offer this, and this is my chain of owners"
 live      the sensor, for one caller: "I am here now", with the caller's own random number in it
@@ -12,6 +13,8 @@ every later owner, wallet or sensor key needs the signature of the owner before.
 
 The wallet key never goes on the sensor. If the owner loses the wallet key, nobody can change the owner any more.
 """
+import re
+
 from . import address
 from .encoding import canonical, sha256
 from .keys import Key, bsv_address, public_der, verify
@@ -57,14 +60,27 @@ def owner_statement(wallet: Key, sensor_public: str, now: int) -> dict:
 
 def change_owner(wallet: Key, owners: list[dict], now: int, new_wallet_public: str | None = None,
                  new_sensor_public: str | None = None) -> list[dict]:
-    """The longer chain. `wallet` is the present owner's. Use it to sell a sensor, or to replace its key."""
+    """The longer chain. `wallet` is the present owner's. Use it to sell a sensor, or to replace its key.
+
+    A sale needs a new sensor key too, since the old owner may have kept a copy of the old one, and then `accept_owner`."""
     present = check_owners(owners)
     if present["wallet_key"] != wallet.public:
         raise Refused("this is not the present owner's wallet")
     wallet_key = new_wallet_public or wallet.public
+    if wallet_key != wallet.public and new_sensor_public in (None, present["sensor_key"]):
+        raise Refused("a new owner needs a new sensor key: the old owner may have kept a copy of this one")
     return owners + [_signed(wallet, "change", {
         "v": VERSION, "type": "change", "previous": _hash(owners[-1]), "signed_by": wallet.public, "wallet_key": wallet_key,
         "sensor_key": new_sensor_public or present["sensor_key"], "pay_to": bsv_address(wallet_key), "time": now})]
+
+
+def accept_owner(wallet: Key, owners: list[dict]) -> list[dict]:
+    """Signed by the new owner, after the old one signed the change."""
+    if len(owners) < 2 or owners[-1].get("wallet_key") != wallet.public:
+        raise Refused("this wallet is not named as the new owner")
+    done = owners[:-1] + [{**owners[-1], "accepted": wallet.sign("accept", owners[-1])}]
+    check_owners(done)
+    return done
 
 
 def _hash(doc: dict) -> str:
@@ -79,9 +95,15 @@ def check_owners(owners: list[dict]) -> dict:
         present = _open(owners[0], "owner", "wallet_key")
         identity = sha256(b"sensora/3/id\n", bytes.fromhex(present["wallet_key"]), bytes.fromhex(present["sensor_key"])).hex()
         for before, doc in zip(owners, owners[1:]):
-            wallet_key, present = present["wallet_key"], _open(doc, "change", "signed_by")
-            if present["signed_by"] != wallet_key or present["previous"] != _hash(before):
+            old, change = present, {name: value for name, value in doc.items() if name != "accepted"}
+            present = _open(change, "change", "signed_by")
+            if present["signed_by"] != old["wallet_key"] or present["previous"] != _hash(before):
                 raise Refused("a change of owner was not signed by the owner before")
+            if present["wallet_key"] != old["wallet_key"]:
+                if present["sensor_key"] == old["sensor_key"]:
+                    raise Refused("a new owner needs a new sensor key")
+                if not verify(present["wallet_key"], "accept", change, str(doc.get("accepted"))):
+                    raise Refused("the new owner has not accepted the sensor")
         if any(bsv_address(doc["wallet_key"]) != doc["pay_to"] for doc in owners):
             raise Refused("the payment address does not belong to the owner's wallet")
         return {"sensor_id": identity, "since": present["time"],
@@ -142,6 +164,7 @@ def check_advert(doc: dict, now: int, withdrawals: list[dict] = (), known: list[
         belongs = False
     if not belongs:
         raise Refused("the IPv6 address was not made from the sensor's key")
+    _check_services(body.get("services"))
     owner = check_owners(body.get("owners"))
     if owner["sensor_key"] != body["sensor_key"]:
         raise Refused("the owner's statement is about another sensor key")
@@ -150,6 +173,17 @@ def check_advert(doc: dict, now: int, withdrawals: list[dict] = (), known: list[
     if withdrawn(body["owners"], withdrawals):
         raise Refused("the owner has withdrawn this sensor")
     return {**body, "sensor_id": owner["sensor_id"], "owner": owner}
+
+
+def _check_services(services: list[dict]) -> None:
+    """Names are short plain words, since people and AI assistants read them; a price is a whole number."""
+    good = isinstance(services, list) and 0 < len(services) <= 20 and all(
+        isinstance(s, dict) and isinstance(s.get("kind"), str) and re.fullmatch(r"[a-z0-9_]{1,40}", s["kind"])
+        and (s.get("price_sats_per_reading") is None or type(s["price_sats_per_reading"]) is int
+             and 0 < s["price_sats_per_reading"] < 2 ** 50)
+        and isinstance(s.get("simulated", False), bool) and type(s.get("every_seconds", 1)) is int for s in services)
+    if not good:
+        raise Refused("the advert's services are not in the right form")
 
 
 def newest(adverts: list[dict]) -> dict[str, dict]:

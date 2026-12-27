@@ -45,7 +45,7 @@ class Shop:
             return 200, proof.bundle(hour, self.store.rows(hour["start"]), [0])
         return 404, {"error": "Not found."}
 
-    def post(self, target: str, body: dict, now: int | None = None) -> tuple[int, dict]:
+    def post(self, target: str, body: dict, now: int | None = None, caller: str = "") -> tuple[int, dict]:
         now = int(now or time.time())
         if target not in ("/v3/quote", "/v3/readings"):
             return 404, {"error": "Not found."}
@@ -55,7 +55,7 @@ class Shop:
             if target == "/v3/quote":
                 quote = self.seller.quote(body, now)
                 return 200, {"quote": quote, "memo": selling.memo(quote)}
-            return 200, self.seller.collect(body.get("quote"), body.get("claim"), body.get("page", 0), now)
+            return 200, self.seller.collect(body.get("quote"), body.get("claim"), body.get("page", 0), now, caller)
         except selling.NotYet as reason:
             return reason.status, {"error": str(reason)}
         except Refused as reason:
@@ -65,4 +65,4 @@ class Shop:
 
 
 def make_server(host: str, port: int, shop: Shop):
-    return web.serve(host, port, shop.get, shop.post)
+    return web.serve(host, port, lambda target, caller: shop.get(target), lambda target, body, caller: shop.post(target, body, None, caller))

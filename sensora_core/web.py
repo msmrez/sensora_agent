@@ -3,10 +3,12 @@ import ipaddress
 import json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LARGEST_REQUEST = 100_000  # bytes
 MOST_PER_CALLER = 16       # open connections from one address, or one IPv6 network
+MOST_HERE = 256            # from this computer: a web server in front, with every buyer behind it
 
 
 def _caller(place: str) -> str:
@@ -17,13 +19,34 @@ def _caller(place: str) -> str:
     return str(ipaddress.ip_network((where, 64), strict=False)) if where.version == 6 and not where.ipv4_mapped else str(where)
 
 
+def _is_here(caller: str) -> bool:
+    return caller.startswith("127.") or caller == "::/64"
+
+
+class Limit:
+    """So many a minute from one caller, and so many from everyone together."""
+
+    def __init__(self, each: int, total: int):
+        self.each, self.total, self.recent, self.lock = each, total, [], threading.Lock()
+
+    def allows(self, caller: str = "") -> bool:
+        with self.lock:
+            now = time.monotonic()
+            self.recent = [item for item in self.recent if item[0] > now - 60]
+            if len(self.recent) >= self.total or (
+                    caller and not _is_here(caller) and sum(item[1] == caller for item in self.recent) >= self.each):
+                return False
+            self.recent.append((now, caller))
+            return True
+
+
 def serve(host: str, port: int, get, post) -> ThreadingHTTPServer:
-    """get(target) and post(target, body) return (status, answer)."""
+    """get(target, caller) and post(target, body, caller) return (status, answer)."""
     class Handler(BaseHTTPRequestHandler):
         timeout = 10  # seconds; a caller that says nothing must not hold a thread
 
         def do_GET(self):
-            self._send(*get(self.path))
+            self._send(*get(self.path, _caller(self.client_address[0])))
 
         def do_POST(self):
             try:
@@ -33,7 +56,7 @@ def serve(host: str, port: int, get, post) -> ThreadingHTTPServer:
                 body = json.loads(self.rfile.read(size))
             except (ValueError, RecursionError):
                 return self._send(400, {"error": f"Send one JSON object of {LARGEST_REQUEST:,} bytes at most."})
-            self._send(*post(self.path, body))
+            self._send(*post(self.path, body, _caller(self.client_address[0])))
 
         def do_OPTIONS(self):  # a page on another site asks this before it sends an order
             self.send_response(204)
@@ -60,7 +83,8 @@ def serve(host: str, port: int, get, post) -> ThreadingHTTPServer:
 
         def verify_request(self, request, client):
             with self.counting:
-                return self.open_now.get(_caller(client[0]), 0) < MOST_PER_CALLER
+                caller = _caller(client[0])
+                return self.open_now.get(caller, 0) < (MOST_HERE if _is_here(caller) else MOST_PER_CALLER)
 
         def process_request(self, request, client):
             with self.counting:

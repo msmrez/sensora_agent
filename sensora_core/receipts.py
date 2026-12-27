@@ -9,6 +9,8 @@ from .encoding import sha256
 from .proof import root_from_path
 
 IN_BLOCK, SEEN, MISSING, UNKNOWN = "in a block", "on the network, not in a block yet", "not recorded", "could not be looked up"
+LATE = "in a block, but more than a day after the hour"  # a history made up later would look like this
+IN_TIME = 86400  # seconds
 
 
 def _32(text: str | None) -> bytes:
@@ -54,7 +56,8 @@ def check(receipt: dict, fingerprint: str) -> tuple[str, str]:
         raise Refused(f"the receipt is not good: {reason}") from None
 
 
-def on_chain(receipt: dict | None, fingerprint: str, look_up=payments.look_up) -> str:
+def on_chain(receipt: dict | None, fingerprint: str, look_up=payments.look_up, start: int | None = None) -> str:
+    """`start` is the hour's: with it, a record that was made long after the hour is told apart."""
     if receipt is None:
         return MISSING
     txid, top = check(receipt, fingerprint)
@@ -73,4 +76,6 @@ def on_chain(receipt: dict | None, fingerprint: str, look_up=payments.look_up) -
         carries = False
     if not carries:
         raise Refused("the transaction in the receipt does not carry this hour's hash")
+    if start is not None and type(mined) is int and mined > start + 3600 + IN_TIME:
+        return LATE
     return IN_BLOCK if mined else SEEN

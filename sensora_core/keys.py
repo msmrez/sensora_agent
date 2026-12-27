@@ -1,6 +1,7 @@
 """secp256k1 keys (the BSV curve). The same class serves the sensor's key and the seller's wallet key."""
 import hashlib
 import os
+import re
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
@@ -14,10 +15,9 @@ _ECDSA = ec.ECDSA(hashes.SHA256())
 
 
 def _public(public_hex: str) -> ec.EllipticCurvePublicKey:
-    data = bytes.fromhex(public_hex)
-    if len(data) != 33:
-        raise ValueError("expected a compressed public key (33 bytes)")
-    return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256K1(), data)
+    if not re.fullmatch(r"0[23][0-9a-f]{64}", public_hex):  # one way to write a key, so two texts are never one key
+        raise ValueError("expected a compressed public key (66 small hex digits)")
+    return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256K1(), bytes.fromhex(public_hex))
 
 
 def public_der(public_hex: str) -> bytes:

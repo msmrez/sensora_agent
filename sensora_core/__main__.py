@@ -141,7 +141,8 @@ def check(args) -> dict:
     known = json.loads(file.read_text()) if file.exists() else {}
     found = buyer.check_sensor(args.url)
     if found["sensor_id"] in known:
-        documents.check_advert(buyer._get(f"{args.url.rstrip('/')}/v3/advert"), int(time.time()), known=known[found["sensor_id"]])
+        if not documents.continues(found["owners"], known[found["sensor_id"]]):
+            raise documents.Refused("the owner is not the one you knew, and that owner did not sign the change")
     elif any(doc["sensor_key"] == found["sensor_key"] for owners in known.values() for doc in owners):
         raise documents.Refused("you know this sensor under another owner; it may have been stolen")
     file.write_text(json.dumps({**known, found["sensor_id"]: found["owners"]}))
@@ -160,11 +161,13 @@ def verify(args) -> dict:
 
 
 def sign_ownership(args) -> list[dict] | dict:
-    wallet, now = Key.from_wif(getpass.getpass("Present owner's wallet key (WIF), not shown and not saved: ")), int(time.time())
+    wallet, now = Key.from_wif(getpass.getpass(f"{'New' if args.command == 'accept' else 'Present'} owner's wallet key (WIF), not shown and not saved: ")), int(time.time())
     if args.command == "own":
         return [documents.owner_statement(wallet, args.sensor_key, now)]
     if args.command == "withdraw":
         return documents.withdrawal(wallet, _owners(args.owners), now)
+    if args.command == "accept":
+        return documents.accept_owner(wallet, _owners(args.owners))
     if not (args.new_sensor_key or args.new_wallet_key):
         raise documents.Refused("name a new sensor key, a new wallet key, or both")
     return documents.change_owner(wallet, _owners(args.owners), now, args.new_wallet_key, args.new_sensor_key)
@@ -183,7 +186,8 @@ def main() -> None:
     change = commands.add_parser("change", help=where + "sell a sensor, or replace its lost or stolen key")
     change.add_argument("owners", help="the file that `own` or `change` made")
     change.add_argument("--new-sensor-key")
-    change.add_argument("--new-wallet-key", help="the public key of the new owner's wallet")
+    change.add_argument("--new-wallet-key", help="the public key of the new owner's wallet; needs a new sensor key too")
+    commands.add_parser("accept", help="on the NEW owner's computer: take over a sensor that was sold to you").add_argument("owners")
     commands.add_parser("withdraw", help=where + "sign that a sensor must not be sold").add_argument("owners")
     start = commands.add_parser("run", help="on the sensor: read, sign, record and answer")
     start.add_argument("config")
@@ -214,7 +218,7 @@ def main() -> None:
     elif args.command == "address":
         key, modifier = _state(Path(args.folder))
         print(address.make(args.prefix, modifier, public_der(key.public)))
-    elif args.command in ("own", "change", "withdraw"):
+    elif args.command in ("own", "change", "accept", "withdraw"):
         try:
             print(json.dumps(sign_ownership(args), indent=2))
         except ValueError as reason:

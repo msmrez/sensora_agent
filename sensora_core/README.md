@@ -33,16 +33,17 @@ The payment is one ordinary BSV transaction with two outputs: the price to the a
 
 ## Owning a sensor
 
-All three run on the owner's own computer and ask for the wallet key. They don't show or save it.
+These run on the owner's own computer and ask for the wallet key. They don't show or save it.
 
 ```
 python -m sensora_core own SENSOR_KEY > owner.json
 python -m sensora_core change owner.json --new-sensor-key KEY > owner-2.json     # a lost or stolen sensor key
-python -m sensora_core change owner.json --new-wallet-key KEY > owner-2.json     # sold
+python -m sensora_core change owner.json --new-wallet-key KEY --new-sensor-key KEY > offer.json    # sold
+python -m sensora_core accept offer.json > owner-2.json                          # run by the new owner
 python -m sensora_core withdraw owner.json > withdrawal.json                     # stop sales; send it to the indexer
 ```
 
-Keep the newest owner file. A replaced sensor needs it, and so does the next change.
+A sale needs a new sensor key, because the old owner may have kept a copy of the old one, and the new owner's signature, so nobody can be named as owner without agreeing. Keep the newest owner file. A replaced sensor needs it, and so does the next change.
 
 ## Try it on one computer
 

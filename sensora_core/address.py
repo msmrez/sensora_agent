@@ -43,7 +43,10 @@ def make(prefix: str, modifier: bytes, key_der: bytes, collisions: int = 0, sec:
 
 def check(address: str, modifier: bytes, key_der: bytes, collisions: int = 0, min_sec: int = SEC) -> bool:
     """RFC 3972, section 5: does this address belong to this key?"""
-    packed = ipaddress.IPv6Address(address).packed
+    place = ipaddress.IPv6Address(address)
+    if str(place) != address or place.scope_id:  # one way to write an address
+        return False
+    packed = place.packed
     sec = packed[8] >> 5
     return (sec >= min_sec and collisions in (0, 1, 2) and len(modifier) == 16
             and _interface_id(modifier, packed[:8], collisions, key_der, sec) == packed[8:]

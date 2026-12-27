@@ -9,10 +9,7 @@ The memo is a hash of the quote, so a payment counts for one quote only and says
 The buyer's key is in the quote, so someone who sees the payment on the blockchain cannot collect the readings.
 The sensor keeps nothing until a payment is found, so asking for quotes costs it nothing.
 """
-import threading
-import time as clock
-
-from . import payments, proof, receipts, sealed
+from . import payments, proof, receipts, sealed, web
 from .documents import VERSION, Refused, _open, _signed
 from .encoding import canonical, sha256
 from .keys import Key
@@ -20,7 +17,7 @@ from .proof import HOUR
 from .store import Store
 
 MOST_HOURS = 31 * 24
-PAGE = 24                 # hours in one answer
+PAGE = 10_000             # readings in one answer, or one hour if that is more
 PAY_WITHIN = 900          # seconds
 CLAIM_WITHIN = 7 * 86400  # seconds after that
 UNCONFIRMED_LIMIT = 1_000_000  # satoshis, about $0.14 in November 2026; a larger payment must be in a block first
@@ -52,17 +49,27 @@ def claim(buyer: Key, quote: dict, txid: str) -> dict:
                                     "txid": txid})
 
 
+def _pages(hours: list[dict]) -> list[list[dict]]:
+    pages, size = [], PAGE
+    for hour in hours:
+        if size + hour["count"] > PAGE:
+            pages.append([])
+            size = 0
+        pages[-1].append(hour)
+        size += hour["count"]
+    return pages
+
+
 class Seller:
     """The sensor's side. `pay_to` comes from the owner's signed statement; no wallet key is here."""
 
     def __init__(self, sensor: Key, store: Store, pay_to: str, sats_per_reading: int, look_up=payments.look_up,
-                 lookups_a_minute: int = 30, unconfirmed_limit: int = UNCONFIRMED_LIMIT):
+                 lookups_a_minute: int = 120, unconfirmed_limit: int = UNCONFIRMED_LIMIT):
         if type(sats_per_reading) is not int or sats_per_reading < 1:
             raise ValueError("price_sats_per_reading must be a whole number of 1 or more")
         self.sensor, self.store, self.pay_to, self.price = sensor, store, pay_to, sats_per_reading
-        self.look_up, self.lookups_a_minute, self.unconfirmed_limit = look_up, lookups_a_minute, unconfirmed_limit
-        self._recent: list[float] = []
-        self._lock = threading.Lock()
+        self.look_up, self.unconfirmed_limit = look_up, unconfirmed_limit
+        self.limit = web.Limit(20, lookups_a_minute)
 
     def quote(self, signed_order: dict, now: int) -> dict:
         body = _open(signed_order, "order", "buyer_key")
@@ -83,7 +90,7 @@ class Seller:
             "data": digest([proof.fingerprint(hour) for hour in hours]), "price_sats": count * self.price,
             "pay_to": self.pay_to, "pay_before": now + PAY_WITHIN})
 
-    def collect(self, quote: dict, signed_claim: dict, page: int, now: int) -> dict:
+    def collect(self, quote: dict, signed_claim: dict, page: int, now: int, caller: str = "") -> dict:
         terms = _open(quote, "quote", "sensor_key")
         asked = _open(signed_claim, "claim", "buyer_key")
         if terms["sensor_key"] != self.sensor.public or asked["buyer_key"] != terms["buyer_key"]:
@@ -94,23 +101,23 @@ class Seller:
         if not self.store.sold(txid, asked["memo"]):
             if now > terms["pay_before"] + CLAIM_WITHIN:
                 raise Refused("this quote is too old")
+            if not self.limit.allows(caller):
+                raise NotYet(429, "Too many claims just now. Try again in a minute.")
             self._find_payment(terms, txid, asked["memo"])
             self.store.add_sale(txid, asked["memo"], terms["price_sats"], now)
-        hours = self.store.closed(terms["from"], terms["to"])
-        pages = -(-len(hours) // PAGE)
-        if type(page) is not int or not 0 <= page < pages:
+        # Hours that were signed after the quote are not part of it, even when they fall in its range.
+        hours = self.store.closed(terms["from"], terms["to"])[:terms["hours"]]
+        if digest([proof.fingerprint(hour) for hour in hours]) != terms["data"]:
+            raise Refused("this sensor no longer has the readings in the quote")
+        pages = _pages(hours)
+        if type(page) is not int or not 0 <= page < len(pages):
             raise Refused("there is no such page")
-        chosen = hours[page * PAGE:(page + 1) * PAGE]
-        return {"page": page, "pages": pages, "sealed": sealed.seal(terms["buyer_key"], {"hours": [
+        chosen = pages[page]
+        return {"page": page, "pages": len(pages), "sealed": sealed.seal(terms["buyer_key"], {"hours": [
             {**proof.whole(hour, self.store.rows(hour["start"])), "receipt": self.store.receipt(hour["start"])}
             for hour in chosen]})}
 
     def _find_payment(self, terms: dict, txid: str, note: str) -> None:
-        with self._lock:  # every buyer together, so nobody can use the sensor to flood the blockchain services
-            self._recent = [t for t in self._recent if t > clock.monotonic() - 60]
-            if len(self._recent) >= self.lookups_a_minute:
-                raise NotYet(429, "Too many claims just now. Try again in a minute.")
-            self._recent.append(clock.monotonic())
         try:
             raw, mined = self.look_up(txid)
         except payments.Unreachable:
@@ -136,8 +143,13 @@ def check_quote(quote: dict, advert: dict, wanted: dict, most_sats: int, now: in
         raise Refused("the quote asks to pay someone other than the sensor's owner")
     if any(terms[name] != wanted[name] for name in ("buyer_key", "from", "to")):
         raise Refused("the quote is not for what was ordered")
-    price = terms["price_sats"]
-    if type(price) is not int or not 0 < price <= most_sats:
+    price, count = terms["price_sats"], terms["readings"]
+    if type(price) is not int or type(count) is not int or count < 1 or price < 1:
+        raise Refused("the quote is not in the right form")
+    if price not in [count * service["price_sats_per_reading"] for service in advert["services"]
+                     if service.get("price_sats_per_reading")]:
+        raise Refused("the price is not the one in the sensor's advert")
+    if price > most_sats:
         raise Refused(f"the price of {price} satoshis is over the limit of {most_sats}")
     if type(terms["pay_before"]) is not int or terms["pay_before"] <= now:
         raise Refused("the quote has run out")
@@ -155,16 +167,18 @@ def check_delivery(quote: dict, hours: list[dict], look_up=payments.look_up) -> 
     for hour in hours:
         items, fingerprint = proof.check_whole(hour, terms["sensor_key"])
         start, previous = hour["hour"]["start"], hour["hour"]["previous"]
+        if not terms["from"] <= start < terms["to"] or start % HOUR or record and start <= record[-1]["start"]:
+            raise Refused("the sensor sent hours other than the ones that were ordered")
         if before is not None and previous != before:
             warnings.append(f"The hour that starts at {start} does not follow the one before it: signed hours are missing.")
         readings += items
         fingerprints.append(fingerprint)
-        record.append({"start": start, "readings": len(items), "recorded": receipts.on_chain(hour.get("receipt"), fingerprint,
-                                                                                            look_up)})
+        record.append({"start": start, "readings": len(items), "recorded": receipts.on_chain(
+            hour.get("receipt"), fingerprint, look_up, start)})
         before = fingerprint
     if digest(fingerprints) != terms["data"] or len(readings) != terms["readings"]:
         raise Refused("the readings are not the ones that were paid for")
-    for state in (receipts.MISSING, receipts.UNKNOWN):
+    for state in (receipts.MISSING, receipts.UNKNOWN, receipts.LATE):
         count = sum(item["recorded"] == state for item in record)
         if count:
             warnings.append(f"{count} of {len(record)} hours: {'not recorded on the blockchain' if state == receipts.MISSING else state}.")
@@ -177,9 +191,9 @@ def collect_all(post, buyer: Key, quote: dict, txid: str, look_up=payments.look_
     while page < pages:
         answer = post("/v3/readings", {"quote": quote, "claim": signed_claim, "page": page})
         try:
-            pages = min(int(answer["pages"]), -(-MOST_HOURS // PAGE))
+            pages = min(int(answer["pages"]), MOST_HOURS)
             hours += sealed.unseal(buyer, answer["sealed"])["hours"]
-        except (KeyError, TypeError, ValueError) as reason:
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as reason:
             raise reason if isinstance(reason, Refused) else Refused("the delivery is not in the right form") from None
         page += 1
     return check_delivery(quote, hours, look_up)

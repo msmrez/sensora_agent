@@ -27,8 +27,8 @@ def _ask(url: str) -> bytes | None:
         raise
 
 
-def look_up(txid: str, ask=_ask) -> tuple[bytes | None, bool]:
-    """(the raw transaction or None, whether it is in a block). Two services are asked; the raw data must hash to the
+def look_up(txid: str, ask=_ask) -> tuple[bytes | None, int | bool]:
+    """(the raw transaction or None, the time of its block, or True or False when only that is known). Two services are asked; the raw data must hash to the
     transaction's id, so neither can invent a payment."""
     if not re.fullmatch(r"[0-9a-f]{64}", txid):
         raise ValueError("a transaction id is 64 small hex digits")
@@ -38,7 +38,7 @@ def look_up(txid: str, ask=_ask) -> tuple[bytes | None, bool]:
         if found:
             data = json.loads(found)
             raw = _genuine(base64.b64decode(data["transaction"]), txid)
-            mined = raw is not None and bool(data.get("block_height"))
+            mined = raw is not None and _block(data.get("block_height"), data.get("block_time"))
     except (OSError, ValueError, KeyError, TypeError):
         failed += 1
     if raw is None or not mined:
@@ -46,12 +46,18 @@ def look_up(txid: str, ask=_ask) -> tuple[bytes | None, bool]:
             text = ask(BITAILS_RAW.format(txid)) if raw is None else None
             raw = raw or (_genuine(bytes.fromhex(text.decode().strip()), txid) if text else None)
             status = ask(BITAILS.format(txid)) if raw else None
-            mined = mined or bool(status and json.loads(status).get("blockheight"))
+            if not mined and status:
+                data = json.loads(status)
+                mined = _block(data.get("blockheight"), data.get("blocktime"))
         except (OSError, ValueError, AttributeError):
             failed += 1
     if raw is None and failed:
         raise Unreachable
     return raw, mined
+
+
+def _block(height, time) -> int | bool:
+    return (time if type(time) is int and time > 0 else True) if height else False
 
 
 def _genuine(raw: bytes, txid: str) -> bytes | None:
