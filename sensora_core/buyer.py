@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 
 from . import documents, payments, proof, receipts
-from .documents import Refused
+from .documents import Refused, reads_strangers
 
 
 def _load(url: str, seconds: float, body: dict | None = None, most: int = 5_000_000) -> dict:
@@ -143,6 +143,7 @@ def check_sensor(base: str, get=_get, now: int | None = None, withdrawals: list[
             "last_hour": advert["last_hour"], "blockchain": recorded, "warnings": warnings}
 
 
+@reads_strangers
 def check_hours(answer: dict, advert: dict, look_up=payments.look_up, now: int | None = None) -> dict:
     """Checks the signed hours and their receipts offline, and looks up the newest receipt's transaction."""
     try:

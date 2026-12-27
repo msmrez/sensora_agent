@@ -6,7 +6,7 @@ SHA-256 of that document is recorded in public. A buyer of any reading gets its 
 """
 import os
 
-from .documents import VERSION, Refused, _open, _signed
+from .documents import VERSION, Refused, _open, _signed, reads_strangers
 from .encoding import canonical, sha256
 from .keys import Key
 
@@ -86,6 +86,7 @@ def bundle(hour: dict, rows: list[tuple[dict, str]], wanted: list[int]) -> dict:
                                         "path": path(leaves, i)} for i in wanted]}
 
 
+@reads_strangers
 def check_bundle(data: dict, sensor_key: str) -> tuple[list[dict], str]:
     """Returns the readings and the fingerprint to look up in public, or raises Refused."""
     body = _open(data.get("hour"), "hour", "sensor_key")
@@ -111,6 +112,7 @@ def whole(hour: dict, rows: list[tuple[dict, str]]) -> dict:
     return {"hour": hour, "readings": [{"reading": item, "salt": salt} for item, salt in rows]}
 
 
+@reads_strangers
 def check_whole(data: dict, sensor_key: str) -> tuple[list[dict], str]:
     """As check_bundle, for `whole`: also proves that no reading of the hour was left out."""
     body = _open(data.get("hour"), "hour", "sensor_key")

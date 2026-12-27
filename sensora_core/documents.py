@@ -13,6 +13,7 @@ every later owner, wallet or sensor key needs the signature of the owner before.
 
 The wallet key never goes on the sensor. If the owner loses the wallet key, nobody can change the owner any more.
 """
+import functools
 import re
 
 from . import address
@@ -28,6 +29,19 @@ MOST_OWNERS = 100
 
 class Refused(ValueError):
     """A document that must not be trusted, with the reason in plain words."""
+
+
+def reads_strangers(work):
+    """For whatever reads what a stranger sent: a wrong form is a refusal like any other, so callers expect one error."""
+    @functools.wraps(work)
+    def safe(*args, **more):
+        try:
+            return work(*args, **more)
+        except Refused:
+            raise
+        except (AttributeError, IndexError, KeyError, OverflowError, RecursionError, TypeError, ValueError):
+            raise Refused("what was sent is not in the right form") from None
+    return safe
 
 
 def _signed(key: Key, kind: str, body: dict) -> dict:
@@ -87,6 +101,7 @@ def _hash(doc: dict) -> str:
     return sha256(canonical(doc)).hex()
 
 
+@reads_strangers
 def check_owners(owners: list[dict]) -> dict:
     """The sensor's identity and its present owner: sensor_id, sensor_key, wallet_key, pay_to, since."""
     if not isinstance(owners, list) or not 0 < len(owners) <= MOST_OWNERS:
@@ -148,6 +163,7 @@ def advert(sensor: Key, owners: list[dict], prefix: str, modifier: bytes, port: 
         "area": (area[:9] if exact_area else area[:5]) if area else None, "services": services, "owners": owners, "time": now})
 
 
+@reads_strangers
 def check_advert(doc: dict, now: int, withdrawals: list[dict] = (), known: list[dict] | None = None,
                  life: int | None = ADVERT_LIFE) -> dict:
     """Everything a buyer or an indexer can test offline. Returns the advert with `sensor_id` and `owner` added.
@@ -205,6 +221,7 @@ def live(sensor: Key, address_: str, nonce: str, last_hour: dict | None, now: in
                                     "nonce": nonce, "last_hour": last_hour, "time": now})
 
 
+@reads_strangers
 def check_live(doc: dict, advert_: dict, nonce: str, now: int) -> dict:
     """Shows that whoever answers holds the sensor's key now, so a copy of old answers does not pass."""
     body = _open(doc, "live", "sensor_key")

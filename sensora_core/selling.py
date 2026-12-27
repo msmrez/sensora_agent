@@ -10,7 +10,7 @@ The buyer's key is in the quote, so someone who sees the payment on the blockcha
 The sensor keeps nothing until a payment is found, so asking for quotes costs it nothing.
 """
 from . import payments, proof, receipts, sealed, web
-from .documents import VERSION, Refused, _open, _signed
+from .documents import VERSION, Refused, _open, _signed, reads_strangers
 from .encoding import canonical, sha256
 from .keys import Key
 from .proof import HOUR
@@ -69,7 +69,7 @@ class Seller:
             raise ValueError("price_sats_per_reading must be a whole number of 1 or more")
         self.sensor, self.store, self.pay_to, self.price = sensor, store, pay_to, sats_per_reading
         self.look_up, self.unconfirmed_limit = look_up, unconfirmed_limit
-        self.limit = web.Limit(20, lookups_a_minute)
+        self.limit = web.Limit(lookups_a_minute // 2, lookups_a_minute)  # a gateway brings many buyers from one address
 
     def quote(self, signed_order: dict, now: int) -> dict:
         body = _open(signed_order, "order", "buyer_key")
@@ -134,6 +134,7 @@ class Seller:
 
 # --- the buyer's side ---------------------------------------------------------
 
+@reads_strangers
 def check_quote(quote: dict, advert: dict, wanted: dict, most_sats: int, now: int) -> dict:
     """What to test before paying. `advert` must already be checked. Returns what to pay."""
     terms = _open(quote, "quote", "sensor_key")
@@ -157,6 +158,7 @@ def check_quote(quote: dict, advert: dict, wanted: dict, most_sats: int, now: in
             "readings": terms["readings"]}
 
 
+@reads_strangers
 def check_delivery(quote: dict, hours: list[dict], look_up=payments.look_up) -> dict:
     """The bought readings, if they are exactly what the quote promised. Raises Refused otherwise.
 

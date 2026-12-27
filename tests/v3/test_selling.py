@@ -346,3 +346,9 @@ def test_hours_other_than_the_ordered_ones_are_refused(deal, shop):
 def test_pages_stay_small_enough_to_send():
     hours = [{"count": n} for n in (3600, 3600, 3600, 3600, 20000, 5)]
     assert [[h["count"] for h in page] for page in selling._pages(hours)] == [[3600, 3600], [3600, 3600], [20000], [5]]
+
+
+def test_a_delivery_of_any_form_is_refused_or_right(deal):
+    for junk in ("x", None, 5, ["x"], [None], [{}], [{"hour": 1}], [{"hour": {}, "readings": [1]}], {"a": 1}):
+        with pytest.raises(Refused):
+            selling.check_delivery(deal[4], junk, no_chain)
