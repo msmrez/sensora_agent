@@ -9,3 +9,12 @@ venv/
 sensor/
 *.key
 *.owner.json
+
+# Never commit keys, settings with secrets, or databases
+key*.txt
+*.env
+.env*
+*.pem
+*.wif
+*.sqlite*
+*.db-*
