@@ -24,7 +24,7 @@ python -m sensora_core collect http://[ADDRESS]:8291 TRANSACTION_ID             
 
 `verify FILE` tests a delivery that someone saved, for example from the marketplace page, and looks its receipts up.
 
-The payment is one ordinary BSV transaction with two outputs: the price to the address, and `OP_FALSE OP_RETURN` with the memo. This code never makes or sends a payment. The steps and the checks on both sides are in `selling.py`; the web addresses are in `server.py`.
+The payment is one BSV transaction with two outputs: the price to the address, and `OP_FALSE OP_RETURN` with the memo. The wallet must be able to add such a data output, which many phone wallets can't. In ElectrumSV, enter two lines under "Pay to": `ADDRESS,AMOUNT` and `asm:OP_FALSE OP_RETURN MEMO_IN_HEX,0`. This code never makes or sends a payment. The steps and the checks on both sides are in `selling.py`; the web addresses are in `server.py`.
 
 - A payment counts for one quote, one memo to a transaction, and only the buyer who asked for the quote can collect.
 - The buyer's side refuses a quote that pays anyone but the owner, or goes over the buyer's limit, and checks that the delivery is exactly what was quoted.
@@ -33,10 +33,12 @@ The payment is one ordinary BSV transaction with two outputs: the price to the a
 
 ## Owning a sensor
 
-These run on the owner's own computer and ask for the wallet key. They don't show or save it.
+These run on the owner's own computer. The simplest way keeps your wallet's key out of it: `--owner-key` signs with a key made only for this, which holds no money, and `--pay-to` names an address of any wallet of yours. Keep a copy of that file, since it is what makes the sensor yours. Without `--owner-key` they ask for the wallet key, and don't show or save it.
 
 ```
-python -m sensora_core own SENSOR_KEY > owner.json
+python -m sensora_core own SENSOR_KEY --owner-key owner.key --pay-to ADDRESS > owner.json
+python -m sensora_core own SENSOR_KEY > owner.json                               # or: asks for your wallet key, and that wallet is paid
+python -m sensora_core change owner.json --pay-to ADDRESS > owner-2.json         # be paid somewhere else
 python -m sensora_core change owner.json --new-sensor-key KEY > owner-2.json     # a lost or stolen sensor key
 python -m sensora_core change owner.json --new-wallet-key KEY --new-sensor-key KEY > offer.json    # sold
 python -m sensora_core accept offer.json KEY > owner-2.json                      # run by the new owner, who made KEY on the sensor
@@ -50,7 +52,7 @@ A sale needs a new sensor key, because the old owner may have kept a copy of the
 ```
 python -m sensora_core key                          # the sensor's key; prints the public part
 python -m sensora_core address 2001:db8:1:2::/64    # its address in that network
-python -m sensora_core own SENSOR_KEY > owner.json  # asks for your wallet key; does not show or save it
+python -m sensora_core own SENSOR_KEY --owner-key owner.key --pay-to ADDRESS > owner.json
 python -m sensora_core run sensora_core/config.example.json --host 127.0.0.1
 python -m sensora_core check http://127.0.0.1:8291
 ```
@@ -72,7 +74,6 @@ To be found by buyers, name the indexers in the settings, for example `"indexers
 - Refunds: a buyer who has paid relies on the sensor to deliver. Keep orders small with a sensor you don't know.
 - Selling has been tested with made-up transactions only.
 - The seller's withdrawals go to an indexer (`POST /v3/withdrawals`); no command sends them yet.
-- Signing inside a wallet app. For now the owner types the wallet key into the command.
 - Prices in dollars. For now they are in satoshis per reading.
 - An address holds for one network. After a network change the settings need the new prefix.
 

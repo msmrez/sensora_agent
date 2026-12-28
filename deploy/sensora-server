@@ -83,7 +83,7 @@ PY
     echo "Settings: $CONFIG/$name.json"
     echo
     echo "Next, on your own computer (never here), sign that this sensor is yours:"
-    echo "  python -m sensora_core own $key > $name.owner.json"
+    echo "  python -m sensora_core own $key --owner-key $name.key --pay-to YOUR_BSV_ADDRESS > $name.owner.json"
     echo "Copy that file here, then: sudo deploy/sensora-server start $name $name.owner.json"
 }
 

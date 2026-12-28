@@ -12,11 +12,14 @@ has its key but not the wallet's, so they can only make a new identity, with no 
 every later owner, wallet or sensor key needs the signature of the owner before.
 
 The wallet key never goes on the sensor. If the owner loses the wallet key, nobody can change the owner any more.
+
+The key called the owner's wallet does not have to hold money. The owner can sign with a key made only for this, and name an
+address of any wallet of theirs to be paid at. Nobody else can name one, because it is inside what the owner signs.
 """
 import functools
 import re
 
-from . import address
+from . import address, payments
 from .encoding import canonical, sha256
 from .keys import Key, bsv_address, public_der, verify
 
@@ -66,16 +69,26 @@ def _fresh(body: dict, now: int, life: int | None, name: str) -> None:
 
 # --- who owns the sensor ------------------------------------------------------
 
-def owner_statement(wallet: Key, sensor_public: str, now: int) -> dict:
-    """The first statement about a sensor. An owner chain is a list that starts with one."""
+def _payable(pay_to: str) -> str:
+    try:
+        payments.pay_script(pay_to)
+    except ValueError:
+        raise Refused("the payment address is not a BSV address") from None
+    return pay_to
+
+
+def owner_statement(wallet: Key, sensor_public: str, now: int, pay_to: str | None = None) -> dict:
+    """The first statement about a sensor. An owner chain is a list that starts with one. Without `pay_to`, the signing wallet is paid."""
     return _signed(wallet, "owner", {"v": VERSION, "type": "owner", "wallet_key": wallet.public,
-                                     "sensor_key": sensor_public, "pay_to": bsv_address(wallet.public), "time": now})
+                                     "sensor_key": sensor_public, "pay_to": _payable(pay_to or bsv_address(wallet.public)),
+                                     "time": now})
 
 
 def change_owner(wallet: Key, owners: list[dict], now: int, new_wallet_public: str | None = None,
-                 new_sensor_public: str | None = None) -> list[dict]:
+                 new_sensor_public: str | None = None, pay_to: str | None = None) -> list[dict]:
     """The longer chain. `wallet` is the present owner's. Use it to sell a sensor, or to replace its key.
 
+    Payments go to `pay_to`; without it, to the address they went to before, or to the new wallet at a sale.
     A sale needs a new sensor key too, since the old owner may have kept a copy of the old one, and then `accept_owner`."""
     present = check_owners(owners)
     if present["wallet_key"] != wallet.public:
@@ -83,18 +96,21 @@ def change_owner(wallet: Key, owners: list[dict], now: int, new_wallet_public: s
     wallet_key = new_wallet_public or wallet.public
     if wallet_key != wallet.public and new_sensor_public in (None, present["sensor_key"]):
         raise Refused("a new owner needs a new sensor key: the old owner may have kept a copy of this one")
+    pay_to = _payable(pay_to or (present["pay_to"] if wallet_key == wallet.public else bsv_address(wallet_key)))
     return owners + [_signed(wallet, "change", {
         "v": VERSION, "type": "change", "previous": _hash(owners[-1]), "signed_by": wallet.public, "wallet_key": wallet_key,
-        "sensor_key": new_sensor_public or present["sensor_key"], "pay_to": bsv_address(wallet_key), "time": now})]
+        "sensor_key": new_sensor_public or present["sensor_key"], "pay_to": pay_to, "time": now})]
 
 
-def accept_owner(wallet: Key, owners: list[dict], sensor_public: str) -> list[dict]:
+def accept_owner(wallet: Key, owners: list[dict], sensor_public: str, pay_to: str | None = None) -> list[dict]:
     """Signed by the new owner, after the old one signed the change. `sensor_public` is the key that the new owner made on the
-    sensor: the old one could have named a key of their own, and gone on signing readings."""
+    sensor: the old one could have named a key of their own, and gone on signing readings. The same goes for `pay_to`."""
     if len(owners) < 2 or owners[-1].get("wallet_key") != wallet.public:
         raise Refused("this wallet is not named as the new owner")
     if owners[-1].get("sensor_key") != sensor_public:
         raise Refused("the old owner named another sensor key than the one you made")
+    if owners[-1].get("pay_to") != (pay_to or bsv_address(wallet.public)):
+        raise Refused("the old owner named another payment address than yours")
     done = owners[:-1] + [{**owners[-1], "accepted": wallet.sign("accept", owners[-1])}]
     check_owners(done)
     return done
@@ -128,8 +144,8 @@ def check_owners(owners: list[dict]) -> dict:
                     raise Refused("a new owner needs a new sensor key")
                 if not verify(present["wallet_key"], "accept", change, str(doc.get("accepted"))):
                     raise Refused("the new owner has not accepted the sensor")
-        if any(bsv_address(doc["wallet_key"]) != doc["pay_to"] for doc in owners):
-            raise Refused("the payment address does not belong to the owner's wallet")
+        for doc in owners:
+            _payable(doc["pay_to"])
         return {"sensor_id": identity, "since": present["time"],
                 **{name: present[name] for name in ("sensor_key", "wallet_key", "pay_to")}}
     except (KeyError, TypeError, AttributeError):

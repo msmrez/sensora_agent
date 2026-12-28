@@ -162,16 +162,24 @@ def verify(args) -> dict:
 
 
 def sign_ownership(args) -> list[dict] | dict:
-    wallet, now = Key.from_wif(getpass.getpass(f"{'New' if args.command == 'accept' else 'Present'} owner's wallet key (WIF), not shown and not saved: ")), int(time.time())
+    now = int(time.time())
+    if args.owner_key:
+        if args.command == "own" and not args.pay_to:
+            raise documents.Refused("name the address to be paid at with --pay-to: the key in this file is not a wallet")
+        if args.command in ("change", "withdraw") and not Path(args.owner_key).exists():
+            raise documents.Refused(f"there is no file {args.owner_key}")
+        wallet = Key.load_or_create(args.owner_key)
+    else:
+        wallet = Key.from_wif(getpass.getpass(f"{'New' if args.command == 'accept' else 'Present'} owner's wallet key (WIF), not shown and not saved: "))
     if args.command == "own":
-        return [documents.owner_statement(wallet, args.sensor_key, now)]
+        return [documents.owner_statement(wallet, args.sensor_key, now, args.pay_to)]
     if args.command == "withdraw":
         return documents.withdrawal(wallet, _owners(args.owners), now)
     if args.command == "accept":
-        return documents.accept_owner(wallet, _owners(args.owners), args.sensor_key)
-    if not (args.new_sensor_key or args.new_wallet_key):
-        raise documents.Refused("name a new sensor key, a new wallet key, or both")
-    return documents.change_owner(wallet, _owners(args.owners), now, args.new_wallet_key, args.new_sensor_key)
+        return documents.accept_owner(wallet, _owners(args.owners), args.sensor_key, args.pay_to)
+    if not (args.new_sensor_key or args.new_wallet_key or args.pay_to):
+        raise documents.Refused("name a new sensor key, a new wallet key or a new payment address")
+    return documents.change_owner(wallet, _owners(args.owners), now, args.new_wallet_key, args.new_sensor_key, args.pay_to)
 
 
 def main() -> None:
@@ -184,14 +192,20 @@ def main() -> None:
     where = "on the owner's own computer, never on the sensor: "
     own = commands.add_parser("own", help=where + "sign that a new sensor is yours")
     own.add_argument("sensor_key")
-    change = commands.add_parser("change", help=where + "sell a sensor, or replace its lost or stolen key")
+    change = commands.add_parser("change", help=where + "sell a sensor, replace its lost or stolen key, or be paid at another address")
     change.add_argument("owners", help="the file that `own` or `change` made")
     change.add_argument("--new-sensor-key")
     change.add_argument("--new-wallet-key", help="the public key of the new owner's wallet; needs a new sensor key too")
     accept = commands.add_parser("accept", help="on the NEW owner's computer: take over a sensor that was sold to you")
     accept.add_argument("owners")
     accept.add_argument("sensor_key", help="the key you made on the sensor yourself, as `key` shows it")
-    commands.add_parser("withdraw", help=where + "sign that a sensor must not be sold").add_argument("owners")
+    stop = commands.add_parser("withdraw", help=where + "sign that a sensor must not be sold")
+    stop.add_argument("owners")
+    for command in (own, change, accept, stop):
+        command.add_argument("--owner-key", metavar="FILE", help="sign with the key in this file, which holds no money, instead of a "
+                                                                 "wallet's key; `own` and `accept` make it on first use")
+    for command in (own, change, accept):
+        command.add_argument("--pay-to", metavar="ADDRESS", help="the BSV address to be paid at, of any wallet of the owner")
     start = commands.add_parser("run", help="on the sensor: read, sign, record and answer")
     start.add_argument("config")
     start.add_argument("--host", help="listen here instead of on the key-based address (for trying things out)")

@@ -146,9 +146,34 @@ def test_thief_cannot_edit_the_owner(sensor, wallet):
     changed = {**advert["owners"][0], "pay_to": bsv_address(thief.public)}
     with pytest.raises(Refused, match="signature"):
         documents.check_advert(resign(sensor[0], "advert", advert, owners=[changed]), NOW)
-    resigned = resign(wallet, "owner", advert["owners"][0], pay_to=bsv_address(thief.public))
-    with pytest.raises(Refused, match="payment address"):
-        documents.check_owners([resigned])
+    renamed = resign(thief, "owner", advert["owners"][0], pay_to=bsv_address(thief.public))
+    with pytest.raises(Refused, match="signature"):
+        documents.check_owners([renamed])
+
+
+def test_owner_can_be_paid_at_an_address_of_another_wallet(sensor, wallet):
+    """So the owner's key can be one that holds no money. Only what the owner signed counts."""
+    other, third = bsv_address(Key.new().public), bsv_address(Key.new().public)
+    owners = [documents.owner_statement(wallet, sensor[0].public, NOW, other)]
+    assert documents.check_advert(make_advert(sensor, wallet, owners=owners), NOW)["owner"]["pay_to"] == other
+    spare = Key.new().public
+    assert documents.check_owners(documents.change_owner(wallet, owners, NOW, new_sensor_public=spare))["pay_to"] == other
+    assert documents.check_owners(documents.change_owner(wallet, owners, NOW, pay_to=third))["pay_to"] == third
+    for junk in ("", "x", other[:-1], other[:-1] + ("2" if other[-1] != "2" else "3"), "1" + other, "3P14159f73E4gFr7JterCCQh9QjiTjiZrG", None, 5):
+        with pytest.raises(Refused):
+            documents.check_owners([resign(wallet, "owner", owners[0], pay_to=junk)])
+
+
+def test_new_owner_does_not_accept_someone_elses_payment_address(sensor, wallet):
+    new, spare, mine = Key.new(), Key.new().public, bsv_address(Key.new().public)
+    owners = [documents.owner_statement(wallet, sensor[0].public, NOW)]
+    trick = documents.change_owner(wallet, owners, NOW, new.public, spare, bsv_address(wallet.public))
+    with pytest.raises(Refused, match="another payment address"):
+        documents.accept_owner(new, trick, spare)
+    offer = documents.change_owner(wallet, owners, NOW, new.public, spare, mine)
+    with pytest.raises(Refused, match="another payment address"):
+        documents.accept_owner(new, offer, spare)
+    assert documents.check_owners(documents.accept_owner(new, offer, spare, mine))["pay_to"] == mine
 
 
 def test_thief_who_signs_a_new_owner_statement_gets_a_new_identity(sensor, wallet):

@@ -30,7 +30,7 @@ sudo deploy/sensora-server add garden 2001:db8:1:2::/64 eth0 8291
 `add` prints the sensor's public key and address. On your own computer, never on the server, sign that the sensor is yours, and copy the file over:
 
 ```
-python -m sensora_core own SENSOR_KEY > garden.owner.json
+python -m sensora_core own SENSOR_KEY --owner-key garden.key --pay-to YOUR_BSV_ADDRESS > garden.owner.json
 ```
 
 Then start it, open its port with the command that `start` prints, and test it from another computer that has IPv6:
