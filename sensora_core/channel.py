@@ -20,10 +20,12 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import re
 import sqlite3
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from . import broadcast, payments, sealed, spv, transactions, web
 from .documents import VERSION, Refused, _fresh, _open, _signed, reads_strangers
@@ -36,8 +38,13 @@ MOST_READINGS = 500      # in one batch
 MOST_OPEN = 200          # channels at a time
 OPEN, CLOSING, CLOSED = "open", "closing", "closed"
 SIGNED_LIFE = 600        # seconds; how old a buyer's signed request may be
-UNSEEN_KEPT = 2 * 3600   # seconds; how long a channel waits for its deposit
+SETTINGS = {"least_sats": 200, "most_sats": 100_000, "lasts_seconds": 86400, "close_early_seconds": 3 * 3600,
+            "wait_for_block_over_sats": 10_000, "fee_per_kb": 100}
+LEAST_FEE, MOST_FEE = 100, 1000  # satoshis for 1,000 bytes; under that, a refund might never get into a block
+LONGEST = 30 * 86400
 LOOK_AGAIN = 600         # seconds between looks for a closing payment that was sent
+SEND_AGAIN = 60          # seconds between tries to send one
+AT_ONCE = 8              # channels to look after at the same time, so that a slow service doesn't hold the others up
 GIVE_UP = 7 * 86400      # seconds after the channel's end
 
 
@@ -80,22 +87,11 @@ class Channels:
     """The sensor's side."""
 
     def __init__(self, sensor: Key, secret: Key, store: Store, pay_to: str, address: str, settings: dict, file: str = ":memory:",
-                 look_up=payments.look_up, pass_on=broadcast.pass_on, prove=spv.fetch):
+                 pass_on=broadcast.pass_on, prove=spv.fetch):
         self.sensor, self.store, self.pay_to, self.address = sensor, store, pay_to, address
-        self.look_up, self.pass_on, self.prove = look_up, pass_on, prove
+        self.pass_on, self.prove = pass_on, prove
         self._secret = secret._private.private_numbers().private_value.to_bytes(32, "big")
-        self.price = settings["price_sats_per_reading"]
-        self.only = settings["only_buyers"]  # their public keys, or "anyone": has to be said, so nothing opens by accident
-        self.least, self.most = settings.get("least_sats", 200), settings.get("most_sats", 100_000)
-        self.lasts, self.early = settings.get("lasts_seconds", 86400), settings.get("close_early_seconds", 3 * 3600)
-        self.before_block = settings.get("wait_for_block_over_sats", 10_000)
-        self.close_fee = transactions.fee(CLOSING_SIZE, settings.get("fee_per_kb", 100))
-        numbers = (self.price, self.least, self.most, self.lasts, self.early, self.before_block)
-        if any(type(number) is not int or number < 0 for number in numbers) or self.price < 1 or not self.close_fee < self.least <= self.most \
-                or self.early < 3600 or self.lasts < self.early + 1800:
-            raise ValueError("the channel settings do not fit together")
-        if self.only != "anyone" and not (isinstance(self.only, list) and all(re.fullmatch(r"0[23][0-9a-f]{64}", str(key)) for key in self.only)):
-            raise ValueError('only_buyers must list public keys, or say "anyone"')
+        self._set_terms(settings)
         payments.pay_script(pay_to)
         self.limit = web.Limit(30, 120)     # requests that look something up or sign something for a stranger
         self.db, self.lock = sqlite3.connect(file, check_same_thread=False), threading.RLock()
@@ -105,7 +101,27 @@ class Channels:
             self.db.execute("""CREATE TABLE IF NOT EXISTS channels (
                 id TEXT PRIMARY KEY, terms TEXT NOT NULL, deposit TEXT NOT NULL, raw TEXT NOT NULL, state TEXT NOT NULL,
                 paid INTEGER NOT NULL, signature TEXT NOT NULL, after INTEGER NOT NULL DEFAULT -1, count INTEGER NOT NULL DEFAULT 0,
-                seen INTEGER NOT NULL DEFAULT 0, proof TEXT, closing TEXT, sent INTEGER NOT NULL DEFAULT 0, settled INTEGER NOT NULL DEFAULT 0)""")
+                proof TEXT, closing TEXT, tried INTEGER NOT NULL DEFAULT 0, settled INTEGER NOT NULL DEFAULT 0)""")
+
+    def _set_terms(self, settings: dict) -> None:
+        if not isinstance(settings, dict) or (strange := set(settings) - {"price_sats_per_reading", "only_buyers", *SETTINGS}):
+            raise ValueError(f"the channel settings have something strange in them: {strange if isinstance(settings, dict) else settings}")
+        self.price, self.only = settings.get("price_sats_per_reading"), settings.get("only_buyers")
+        # who may buy has to be said, as a list of public keys or "anyone", so that nothing opens by accident
+        if self.only != "anyone" and not (isinstance(self.only, list) and all(re.fullmatch(r"0[23][0-9a-f]{64}", str(key)) for key in self.only)):
+            raise ValueError('only_buyers must list public keys, or say "anyone"')
+        both = {**SETTINGS, **settings}
+        self.least, self.most, self.lasts, self.early, self.before_block, per_kb = (both[name] for name in SETTINGS)
+        for name, least, most in (("price_sats_per_reading", 1, 2 ** 40), ("fee_per_kb", LEAST_FEE, MOST_FEE), ("wait_for_block_over_sats", 0, 2 ** 40),
+                                  ("close_early_seconds", 7200, LONGEST), ("lasts_seconds", self.early, LONGEST), ("least_sats", 1, 2 ** 40),
+                                  ("most_sats", self.least, 2 ** 40)):
+            if type(both.get(name)) is not int or type(least) is not int or not least <= both[name] <= most:
+                raise ValueError(f"the channel setting {name} must be a whole number from {least} to {most}")
+        self.close_fee = transactions.fee(CLOSING_SIZE, per_kb)
+        if self.lasts < self.early + 1800:
+            raise ValueError("a channel must last at least half an hour longer than close_early_seconds")
+        if self.least <= self.close_fee:
+            raise ValueError(f"least_sats must be more than the closing fee of {self.close_fee}")
 
     # --- keys and rows
 
@@ -126,26 +142,36 @@ class Channels:
     # --- what buyers ask
 
     def post(self, path: str, body: dict, now: int, caller: str = "") -> dict:
-        steps = {"terms": self.terms, "refund": self.refund, "start": self.start}
-        if path in steps:
-            if not self.limit.allows(caller):
-                raise NotYet(429, "Too many requests just now. Try again in a minute.")
-            return steps[path](body, now)
+        if path in ("terms", "refund", "start"):
+            return getattr(self, path)(body, now, caller)
         if path in ("look", "buy", "close"):
             with self.lock:
                 answer = getattr(self, path)(*self._asked(body, path, now), now)
-            if path == "close":  # at once; `tend` goes on until it is in a block
-                self._send_closing(body["channel"], now)
+            if path == "close":  # answered at once, and sent beside it; `tend` goes on until it is in a block
+                threading.Thread(target=self._send_closing, args=(body["channel"], now), daemon=True).start()
             return answer
         raise NotYet(404, "Not found.")
 
-    def terms(self, signed_ask: dict, now: int) -> dict:
+    def _allow(self, caller: str) -> None:
+        """Counted only once a request is known to come from someone who may buy, so strangers can't use up the limit."""
+        if not self.limit.allows(caller):
+            raise NotYet(429, "Too many requests just now. Try again in a minute.")
+
+    def _room(self) -> None:
+        """Said before a deposit is sent, not after."""
+        with self.lock:
+            if self.db.execute("SELECT COUNT(*) FROM channels WHERE state = ?", (OPEN,)).fetchone()[0] >= MOST_OPEN:
+                raise NotYet(429, "Too many open channels. Try again later.")
+
+    def terms(self, signed_ask: dict, now: int, caller: str = "") -> dict:
         body = _open(signed_ask, "channel-ask", "buyer_key")
         _fresh(body, now, SIGNED_LIFE, "request")
         if body.get("sensor_key") != self.sensor.public:
             raise Refused("this request is for another sensor")
         if self.only != "anyone" and body["buyer_key"] not in self.only:
             raise Refused("this sensor opens channels for invited buyers only")
+        self._allow(caller)
+        self._room()
         channel = os.urandom(16).hex()
         return {"terms": _signed(self.sensor, "channel", {
             "v": VERSION, "type": "channel", "id": channel, "sensor_key": self.sensor.public, "address": self.address, "buyer_key": body["buyer_key"],
@@ -167,16 +193,20 @@ class Channels:
         payments.pay_script(deposit["back_to"])
         return terms, deposit
 
-    def refund(self, body: dict, now: int) -> dict:
+    def refund(self, body: dict, now: int, caller: str = "") -> dict:
         """Signed before any money moves. It can't cost the owner anything: it is valid only after the channel's end, and before
         that the sensor has closed."""
         terms, deposit = self._agreed(body, now)
         if now >= terms["time"] + 3600:
             raise Refused("these terms are too old; ask for new ones")
+        self._allow(caller)
+        self._room()
         return {"signature": refund(terms, deposit).sign(self._key(terms["id"]))}
 
-    def start(self, body: dict, now: int) -> dict:
+    def start(self, body: dict, now: int, caller: str = "") -> dict:
+        """Nothing is stored until the deposit is on the network, so an invented one takes no room."""
         terms, deposit = self._agreed(body, now)
+        self._allow(caller)
         with self.lock:
             known = self.db.execute("SELECT 1 FROM channels WHERE id = ?", (terms["id"],)).fetchone()
         if known is None:
@@ -186,29 +216,26 @@ class Channels:
             if transactions.txid(raw) != deposit["txid"] or len(outs := payments.outputs(raw)) <= deposit["place"] \
                     or outs[deposit["place"]] != (deposit["sats"], _coin(terms, deposit)[3]):
                 raise Refused("this transaction does not hold the deposit")
-            if not closing(terms, deposit, 0).signed_by(terms["buyer_key"], body["signature"]):
+            if not closing(terms, deposit, 0).signed_by(terms["buyer_key"], body["payment"]):
                 raise Refused("the first closing payment is not signed by the buyer")
             if now >= terms["close_before"]:
                 raise Refused("this channel's time is over")
-            with self.lock:
-                if self.db.execute("SELECT COUNT(*) FROM channels WHERE state != ?", (CLOSED,)).fetchone()[0] >= MOST_OPEN:
-                    raise NotYet(429, "Too many open channels. Try again later.")
-                with self.db:
-                    self.db.execute("INSERT OR IGNORE INTO channels (id, terms, deposit, raw, state, paid, signature) VALUES (?, ?, ?, ?, ?, 0, ?)",
-                                    (terms["id"], json.dumps(terms), json.dumps(deposit), raw.hex(), OPEN, body["signature"]))
-        self._see_deposit(terms["id"])
+            if self._send_within(raw, 10) != broadcast.SENT:  # both sides send it, so neither has to believe the other
+                raise NotYet(402, "The deposit is not on the network yet. Try again soon.")
+            with self.lock, self.db:
+                self.db.execute("INSERT OR IGNORE INTO channels (id, terms, deposit, raw, state, paid, signature) VALUES (?, ?, ?, ?, ?, 0, ?)",
+                                (terms["id"], json.dumps(terms), json.dumps(deposit), raw.hex(), OPEN, body["payment"]))
         with self.lock:
             return self._status(self._row(terms["id"]), now)
 
-    def _see_deposit(self, channel: str) -> None:
-        with self.lock:
-            row = self._row(channel)
-        if row["seen"]:
-            return
-        if self._send(bytes.fromhex(row["raw"])) != broadcast.SENT:  # both sides send it, so neither has to believe the other
-            raise NotYet(402, "The deposit is not on the network yet. Try again soon.")
-        with self.lock:
-            self._set(channel, seen=1)
+    def _send_within(self, raw: bytes, seconds: float) -> str:
+        """A buyer waits about 15 seconds for an answer. The sending itself goes on."""
+        said = queue.Queue()
+        threading.Thread(target=lambda: said.put(self._send(raw)), daemon=True).start()
+        try:
+            return said.get(timeout=seconds)
+        except queue.Empty:
+            return broadcast.UNSURE
 
     def _asked(self, signed: dict, what: str, now: int) -> tuple[sqlite3.Row, dict]:
         body = _open(signed, "channel-" + what, "buyer_key")
@@ -225,21 +252,19 @@ class Channels:
 
     def look(self, row: sqlite3.Row, body: dict, now: int) -> dict:
         """How many readings are there after a time, before anyone pays for them."""
-        if type(body["after"]) is not int:
-            raise Refused("after must be a time in seconds")
+        _time(body["after"])
         return {**self._status(row, now), "readings": len(self.store.after(body["after"], MOST_READINGS))}
 
     def buy(self, row: sqlite3.Row, body: dict, now: int) -> dict:
         terms, deposit = json.loads(row["terms"]), json.loads(row["deposit"])
         after, count, paid = body["after"], body["count"], body["paid"]
-        if any(type(number) is not int for number in (after, count, paid)) or not 0 < count <= MOST_READINGS:
+        _time(after)
+        if type(count) is not int or type(paid) is not int or not 0 < count <= MOST_READINGS:
             raise Refused(f"ask for 1 to {MOST_READINGS} readings at a time")
         again = (paid, after, count) == (row["paid"], row["after"], row["count"])  # an answer was lost: the same one once more
         if not again:
             if row["state"] != OPEN or now >= terms["close_before"]:
-                raise NotYet(409, "This channel is closed.")
-            if not row["seen"]:
-                raise NotYet(402, "The deposit is not on the network yet. Try again soon.")
+                raise NotYet(409, "This channel is closed. Nothing was paid.")
             if paid != row["paid"] + count * terms["price_sats_per_reading"]:
                 raise NotYet(409, f"{row['paid']} satoshis were paid so far, and a reading costs {terms['price_sats_per_reading']}.")
         rows = self.store.after(after, count)
@@ -257,20 +282,21 @@ class Channels:
         return {"sealed": sealed.seal(terms["buyer_key"], batch)}
 
     def close(self, row: sqlite3.Row, body: dict, now: int) -> dict:
+        """The signatures of both sides on the last payment, so that the buyer can send it too."""
         self._finish(row)
         row = self._row(row["id"])
-        return {**self._status(row, now), "raw": row["closing"]}
+        return {**self._status(row, now), "signatures": list(transactions.both_signatures(bytes.fromhex(row["closing"])))}
 
     # --- the end of a channel
 
-    def _finish(self, row: sqlite3.Row) -> None:
-        """Completes the newest closing payment. From here on nothing more can be bought. `tend` sends it."""
-        if row["state"] != OPEN:
-            return
-        terms, deposit = json.loads(row["terms"]), json.loads(row["deposit"])
-        final = closing(terms, deposit, row["paid"])
-        raw = final.raw([transactions.unlock_both(row["signature"], final.sign(self._key(row["id"])))])
-        self._set(row["id"], state=CLOSING, closing=raw.hex())
+    def _finish(self, row: sqlite3.Row) -> str:
+        """Completes the newest closing payment. From here on nothing more can be bought."""
+        if row["closing"]:
+            return row["closing"]
+        final = closing(json.loads(row["terms"]), json.loads(row["deposit"]), row["paid"])
+        raw = final.raw([transactions.unlock_both(row["signature"], final.sign(self._key(row["id"])))]).hex()
+        self._set(row["id"], state=CLOSING, closing=raw)
+        return raw
 
     def _send(self, raw: bytes) -> str:
         try:
@@ -281,51 +307,64 @@ class Channels:
     def _proof(self, raw: str) -> dict | None:
         try:
             return self.prove(transactions.txid(bytes.fromhex(raw)))
-        except payments.Unreachable:
+        except Exception:  # whatever a service says or fails to say here, a closing payment must still be sent
             return None
 
-    def _send_closing(self, channel: str, now: int) -> None:
+    def _send_closing(self, channel: str, now: int) -> str:
         with self.lock:
-            raw = self._row(channel)["closing"]
-        if self._send(bytes.fromhex(raw)) == broadcast.SENT:
+            row = self._row(channel)
+            if row["settled"] or now < row["tried"] + (LOOK_AGAIN if row["state"] == CLOSED else SEND_AGAIN):
+                return broadcast.UNSURE  # just done: nobody can have it sent again and again
+            self._set(channel, tried=now)
+        said = self._send(bytes.fromhex(row["closing"]))
+        if said == broadcast.SENT:
             with self.lock:
-                self._set(channel, state=CLOSED, sent=now)
+                self._set(channel, state=CLOSED)
+        return said
 
     def tend(self, now: int) -> None:
         """Every minute: close the channels whose time has come, send each closing payment until it is in a block, and get the
-        proof that a deposit is in one."""
+        proof that a deposit is in one. What earns money comes first."""
         with self.lock:
-            for row in self.db.execute("SELECT * FROM channels WHERE state = ?", (OPEN,)).fetchall():
-                terms = json.loads(row["terms"])
-                if row["seen"] and now >= terms["close_before"]:
-                    self._finish(row)
-                elif not row["seen"] and now >= terms["time"] + UNSEEN_KEPT:  # its deposit never came, so nothing was sold
-                    with self.db:
-                        self.db.execute("DELETE FROM channels WHERE id = ?", (row["id"],))
-            rows = self.db.execute("SELECT * FROM channels WHERE settled = 0 ORDER BY state = ?, sent", (OPEN,)).fetchall()
-        for row in rows:
-            try:
-                self._tend(row, now)
-            except Exception as error:  # one channel's trouble must not keep the others from closing in time
-                print(f"channel {row['id'][:8]}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+            rows = self.db.execute("SELECT * FROM channels WHERE settled = 0 ORDER BY state = ?, tried", (OPEN,)).fetchall()
+        due = [row for row in rows if row["state"] != OPEN or now >= json.loads(row["terms"])["close_before"]]
+        for some, act in ((due, self._end), ([row for row in rows if row not in due and row["proof"] is None], self._find_deposit)):
+            with ThreadPoolExecutor(AT_ONCE) as pool:
+                for row, done in [(row, pool.submit(act, row["id"], now)) for row in some]:
+                    if error := done.exception():  # one channel's trouble must not keep the others from closing in time
+                        print(f"channel {row['id'][:8]}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 
-    def _tend(self, row: sqlite3.Row, now: int) -> None:
-        if row["state"] == OPEN:
-            if row["proof"] is None and (found := self._proof(row["raw"])):
-                with self.lock:
-                    self._set(row["id"], proof=json.dumps(found), seen=1)
-            return
-        if row["state"] == CLOSED and now < row["sent"] + LOOK_AGAIN:
-            return
-        if found := self._proof(row["closing"]):
+    def _find_deposit(self, channel: str, now: int) -> None:
+        with self.lock:
+            raw = self._row(channel)["raw"]
+        if found := self._proof(raw):
             with self.lock:
-                self._set(row["id"], state=CLOSED, settled=found["time"])
-        elif now > json.loads(row["terms"])["until"] + GIVE_UP:
-            print(f"channel {row['id'][:8]}: its closing payment never got into a block", file=sys.stderr, flush=True)
+                self._set(channel, proof=json.dumps(found))
+
+    def _end(self, channel: str, now: int) -> None:
+        with self.lock:
+            row = self._row(channel)
+            try:
+                raw = self._finish(row)
+            except sqlite3.Error:  # a full disk, for example: get the money in all the same
+                final = closing(json.loads(row["terms"]), json.loads(row["deposit"]), row["paid"])
+                raw = final.raw([transactions.unlock_both(row["signature"], final.sign(self._key(channel)))]).hex()
+                self._send(bytes.fromhex(raw))
+                raise
+        if row["tried"] and now < row["tried"] + (LOOK_AGAIN if row["state"] == CLOSED else SEND_AGAIN):
+            return
+        if row["tried"] and (found := self._proof(raw)):
             with self.lock:
-                self._set(row["id"], state=CLOSED, settled=-1)
-        else:
-            self._send_closing(row["id"], now)
+                self._set(channel, state=CLOSED, settled=found["time"])
+        elif self._send_closing(channel, now) == broadcast.REFUSED and now > json.loads(row["terms"])["until"] + GIVE_UP:
+            print(f"channel {channel[:8]}: the network does not take its closing payment", file=sys.stderr, flush=True)
+            with self.lock:
+                self._set(channel, state=CLOSED, settled=-1)
+
+
+def _time(number) -> None:
+    if type(number) is not int or not -1 <= number < 2 ** 40:
+        raise Refused("after must be a time in seconds")
 
 
 @reads_strangers
@@ -346,8 +385,8 @@ def check_terms(signed: dict, advert: dict, buyer_key: str, most_per_reading: in
     advertised = [service["price_sats_per_reading"] for service in advert["services"] if service.get("price_sats_per_reading")]
     if advertised and terms["price_sats_per_reading"] not in advertised:
         raise Refused("the price is not the one in the sensor's advert")
-    if terms["close_fee"] > 300:
-        raise Refused("the fee for closing is too high")
+    if not transactions.fee(CLOSING_SIZE, LEAST_FEE) <= terms["close_fee"] <= transactions.fee(CLOSING_SIZE, MOST_FEE):
+        raise Refused("the fee for closing is too low or too high")  # the refund has the same one, and must get into a block
     if not now < terms["close_before"] < terms["until"] <= now + 31 * 86400:
         raise Refused("the channel's end is not in the right form")
     public_der(terms["channel_key"])  # refuses anything that is not a key

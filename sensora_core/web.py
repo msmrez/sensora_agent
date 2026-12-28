@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LARGEST_REQUEST = 100_000  # bytes
 MOST_PER_CALLER = 16       # open connections from one address, or one IPv6 network
+MOST_OPEN = 1000           # from everyone together
 MOST_HERE = 256            # from this computer: a web server in front, with every buyer behind it
 
 
@@ -99,7 +100,7 @@ def serve(host: str, port: int, get, post) -> ThreadingHTTPServer:
         def verify_request(self, request, client):
             with self.counting:
                 caller = _caller(client[0])
-                return self.open_now.get(caller, 0) < (MOST_HERE if _is_here(caller) else MOST_PER_CALLER)
+                return sum(self.open_now.values()) < MOST_OPEN and self.open_now.get(caller, 0) < (MOST_HERE if _is_here(caller) else MOST_PER_CALLER)
 
         def process_request(self, request, client):
             with self.counting:

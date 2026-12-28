@@ -71,7 +71,7 @@ def fetch(txid: str, ask=_ask) -> dict | None:
                 raise ValueError("not a block")
             header = _header(json.loads(ask(header_at.format(proof["target"])) or b"null"))
             return {"proof": proof, "header": header, "time": check(txid, proof, header)}
-        except (*BROKEN, OverflowError):  # Refused is a ValueError: a false proof is as good as no answer
+        except (*BROKEN, IndexError, OverflowError, RecursionError):  # Refused is a ValueError: a false proof is as good as no answer
             failed += 1
     if failed:
         raise Unreachable

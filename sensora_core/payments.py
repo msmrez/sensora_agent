@@ -26,8 +26,18 @@ class Unreachable(Exception):
 
 
 def _ask(url: str) -> bytes | None:
-    """The answer, or None when the service says it has no such transaction. A watchdog cuts the connection, so a service that
-    drips its answer can't hold anyone up."""
+    """The answer, or None when the service says it has no such transaction."""
+    status, text = talk(url)
+    if status == 404:
+        return None
+    if status != 200:
+        raise OSError(f"the service answered {status}")
+    return text
+
+
+def talk(url: str, body: dict | None = None) -> tuple[int, bytes]:
+    """(status, answer) to a GET, or to a POST of `body`. A watchdog cuts the connection, so a service that drips its answer
+    can't hold anyone up."""
     parts = urllib.parse.urlsplit(url)
     connection = (http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection)(parts.hostname, parts.port, timeout=8)
     late = threading.Event()
@@ -45,7 +55,9 @@ def _ask(url: str) -> bytes | None:
         watchdog.daemon = True
         watchdog.start()
         try:
-            connection.request("GET", parts.path + (f"?{parts.query}" if parts.query else ""), headers={"User-Agent": "sensora"})
+            connection.request("GET" if body is None else "POST", parts.path + (f"?{parts.query}" if parts.query else ""),
+                               None if body is None else json.dumps(body).encode(),
+                               {"User-Agent": "sensora", **({} if body is None else {"Content-Type": "application/json"})})
             answer = connection.getresponse()
             text = answer.read(2_000_000)
         finally:
@@ -54,11 +66,7 @@ def _ask(url: str) -> bytes | None:
         connection.close()
     if late.is_set():
         raise TimeoutError
-    if answer.status == 404:
-        return None
-    if answer.status != 200:
-        raise OSError(f"the service answered {answer.status}")
-    return text
+    return answer.status, text
 
 
 def look_up(txid: str, ask=_ask) -> tuple[bytes | None, int | bool]:
@@ -179,13 +187,23 @@ def _memos(found: list[tuple[int, bytes]]) -> list[bytes]:
     return [s for _, s in found if s.startswith((start, start[1:]))]
 
 
+def _ends_channel(raw: bytes) -> bool:
+    """Whether it has the form of a channel's closing payment: one input, unlocked by two signatures (see channel.py)."""
+    count, at = _number(raw, 4)
+    size, at = _number(raw, at + 36)
+    unlock = raw[at:at + size]
+    return count == 1 and unlock[:1] == b"\x00" and len(unlock) > 2 and len(unlock) == 3 + unlock[1] + unlock[min(2 + unlock[1], size - 1)]
+
+
 def plain_sums(raw: bytes, address: str) -> set[int]:
-    """What a transaction without a Sensora memo pays to the address, output by output."""
+    """What a transaction without a Sensora memo pays to the address, output by output. A channel's closing payment has paid
+    for its readings already, so it pays for no order."""
     try:
         found = outputs(raw)
+        ended = _ends_channel(raw)
     except IndexError:
         return set()
-    return set() if _memos(found) else {sats for sats, script in found if script == pay_script(address)}
+    return set() if ended or _memos(found) else {sats for sats, script in found if script == pay_script(address)}
 
 
 def pays(raw: bytes, address: str, sats: int, memo: str) -> bool:

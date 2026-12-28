@@ -8,7 +8,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 from .encoding import sha256
 from .keys import ORDER, Key, _public, bsv_address
-from .payments import pay_script
+from .payments import _number, pay_script
 
 LAST = 0xFFFFFFFF   # the sequence number of an input that will not change any more
 VERSION = (1).to_bytes(4, "little")
@@ -81,6 +81,24 @@ class Draft:
 
 def unlock_both(buyer_signature: str, sensor_signature: str) -> bytes:
     return b"\x00" + _push(bytes.fromhex(buyer_signature)) + _push(bytes.fromhex(sensor_signature))
+
+
+def both_signatures(raw: bytes) -> tuple[str, str]:
+    """The two signatures in a transaction whose one input `unlock_both` made."""
+    unlock = raw[4 + 1 + 36 + 1:]
+    first = unlock[1]
+    return unlock[2:2 + first].hex(), unlock[3 + first:3 + first + unlock[2 + first]].hex()
+
+
+def spent(raw: bytes) -> set[tuple[str, int]]:
+    """The coins that a transaction spends, as (transaction id, output number)."""
+    count, at = _number(raw, 4)
+    found = set()
+    for _ in range(count):
+        found.add((raw[at:at + 32][::-1].hex(), int.from_bytes(raw[at + 32:at + 36], "little")))
+        size, at = _number(raw, at + 36)
+        at += size + 4
+    return found
 
 
 def spend_all(key: Key, coins: list[tuple[str, int, int]], outputs: list[tuple[int, bytes]]) -> bytes:

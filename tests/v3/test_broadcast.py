@@ -55,3 +55,17 @@ def test_a_turned_around_signature_is_not_a_second_one():
     r, s = utils.decode_dss_signature(bytes.fromhex(good))
     assert verify(key.public, "quote", doc, good)
     assert not verify(key.public, "quote", doc, utils.encode_dss_signature(r, ORDER - s).hex())
+
+
+def test_every_service_gets_it_and_a_hanging_one_holds_nobody_up():
+    import threading
+    held, given = threading.Event(), []
+
+    def post(url, body):
+        given.append(url)
+        if url == broadcast.BITAILS:
+            held.wait(5)
+        return 200, {"txid": "T", "txStatus": "SEEN_ON_NETWORK"}
+    assert broadcast.pass_on(b"\1", "T", post, None) == broadcast.SENT and not held.is_set()
+    held.set()
+    assert set(given) == {broadcast.BITAILS, broadcast.ARC}

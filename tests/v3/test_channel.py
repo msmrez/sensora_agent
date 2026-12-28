@@ -116,7 +116,7 @@ class World:
 
     def restart(self):
         self.channels = channel.Channels(self.sensor, self.secret, self.store, self.pay_to, self.advert["address"], self.settings,
-                                         str(self.folder / "channels.db"), self.chain.look_up, self.chain.pass_on, self.chain.prove)
+                                         str(self.folder / "channels.db"), self.chain.pass_on, self.chain.prove)
         self.shop = server.Shop(self.sensor, self.store, self.advert, None, self.channels)
 
     def program(self):
@@ -252,7 +252,7 @@ def test_the_network_is_away(world):
     world.chain.down = True
     with pytest.raises(Refused, match="not seen on the network"):
         world.buyer.close()
-    world.chain.down = False
+    world.chain.down, world.now = False, world.now + 61
     world.channels.tend(world.now)  # the sensor sends it by itself
     assert world.chain.held(world.pay_to) == 2 * PRICE
     assert world.buyer.close()["paid"] == 2 * PRICE
@@ -353,7 +353,8 @@ def test_only_invited_buyers(tmp_path):
 
 
 @pytest.mark.parametrize("bad", [{"only_buyers": None}, {"only_buyers": ["x"]}, {"price_sats_per_reading": 0}, {"close_early_seconds": 60},
-                                 {"lasts_seconds": 3600}, {"least_sats": 10}, {"most_sats": 1.5}])
+                                 {"lasts_seconds": 3600}, {"least_sats": 10}, {"most_sats": 1.5}, {"fee_per_kb": 1}, {"fee_per_kb": "100"},
+                                 {"lasts_seconds": 90 * 86400}, {"most_stas": 5}])
 def test_settings_that_do_not_fit(tmp_path, bad):
     with pytest.raises((ValueError, KeyError)):
         World(tmp_path, {**SETTINGS, **bad})
@@ -421,22 +422,178 @@ def test_a_false_deposit_opens_nothing(world):
     body, now = seen["/v3/channel/start"], world.now
     raw = bytes.fromhex(body["raw"])
     for change in ({"raw": (raw[:-4] + b"\1\0\0\0").hex()}, {"raw": (b"\2" + raw[1:]).hex()}, {"raw": raw.hex() + "00"}, {"raw": "00"},
-                   {"signature": "00"}, {"deposit": {**body["deposit"], "sats": 5000}},
+                   {"payment": "00"}, {"deposit": {**body["deposit"], "sats": 5000}},
                    {"deposit": channel.deposit_document(world.buyer.key, body["terms"], body["deposit"]["txid"], 0, 999, world.home)}):
         assert world.shop.post("/v3/channel/start", {**body, **change}, now)[0] == 400
     assert not world.channels.db.execute("SELECT id FROM channels").fetchall()
     assert world.shop.post("/v3/channel/start", body, now)[0] == 200
 
 
-def test_a_deposit_that_never_comes_is_forgotten(world):
+def test_an_invented_deposit_takes_no_room(world):
     world.open()
-    terms, deposit = world.buyer.now["terms"], world.buyer.now["deposit"]
-    world.channels._set(terms["id"], seen=0)
-    with pytest.raises(Refused, match="402"):
-        world.buyer.buy(1)
-    world.now += 3 * 3600
+    row = world.channels._row(world.buyer.now["terms"]["id"])
+    world.channels.db.execute("DELETE FROM channels")
+    world.chain.known.pop(world.buyer.now["deposit"]["txid"]), world.chain.spent.update({key: "x" for key in world.chain.spent})
+    body = {"terms": world.buyer.now["terms"], "deposit": world.buyer.now["deposit"], "raw": row["raw"], "payment": world.buyer.now["first"]}
+    assert world.shop.post("/v3/channel/start", body, world.now)[0] == 402
+    assert not world.channels.db.execute("SELECT id FROM channels").fetchall()
+
+
+def test_a_deposit_that_services_deny_is_not_forgotten(world):
+    """Both turn the second sending down, and neither shows the first: the money is out, and the refund must stay at hand."""
+    world.lose.add("start")
+    with pytest.raises(OSError):
+        world.open()
+    honest, mine = world.chain.pass_on, world.program()
+    mine.pass_on = lambda raw, txid: broadcast.REFUSED
+    with pytest.raises(Refused, match="doesn't show the deposit yet"):
+        mine.open(world.url, world.home, 5, 5000)
+    coins, mine.coins = mine.coins, lambda address_: list(transactions.spent(bytes.fromhex(mine.now["raw"])))  # an old list
+    with pytest.raises(Refused, match="still at this program's address"):
+        mine.open(world.url, world.home, 5, 5000)
+    assert mine.now is None
+    world.now += 86400 + 7201
+    mine.pass_on, mine.coins = honest, coins
+    assert mine.refund()["back_to_you"] == world.chain.held(world.home) > 900
+    with pytest.raises(Refused, match="no channel"):
+        mine.refund()
+
+
+def test_a_buyer_is_never_stuck_in_a_dead_channel(world):
+    """The sensor closed by itself, and then it was gone for good."""
+    world.open()
+    world.buyer.buy(3)
+    world.now += 86400 - 3 * 3600
     world.channels.tend(world.now)
-    assert deposit and not world.channels.db.execute("SELECT id FROM channels").fetchall()
+    assert world.chain.held(world.pay_to) == 9
+    with pytest.raises(Refused, match="Run `close`"):
+        world.buyer.buy(1)
+    world.now += 6 * 3600
+    with pytest.raises(Refused, match="closed the channel already"):
+        world.buyer.refund()
+    assert world.buyer.now is None
+
+
+def test_a_closing_payment_with_false_signatures_is_not_kept(world):
+    world.open()
+    world.buyer.buy(3)
+    honest = world.post
+
+    def false(url, path, body):
+        answer = honest(url, path, body)
+        if path.endswith("close"):
+            answer["signatures"][1] = channel.closing(world.buyer.now["terms"], world.buyer.now["deposit"], 9).sign(Key.new())
+        return answer
+    world.buyer.post = false
+    with pytest.raises(Refused, match="something else than what you signed"):
+        world.buyer.close()
+    world.buyer.post = honest
+    assert world.buyer.close()["paid"] == 9
+
+
+def test_the_owner_is_paid_whatever_one_service_does(world):
+    world.open()
+    world.buyer.buy(3)
+    world.now += 86400 - 3 * 3600
+
+    def strange(txid):
+        raise RecursionError
+    world.channels.prove = strange
+    world.channels.tend(world.now)
+    assert world.chain.held(world.pay_to) == 9
+
+
+def test_a_full_disk_at_the_end(world):
+    world.open()
+    world.buyer.buy(3)
+    world.now += 86400 - 3 * 3600
+    world.channels.db.execute("PRAGMA query_only = ON")
+    world.channels.tend(world.now)
+    assert world.chain.held(world.pay_to) == 9
+
+
+def test_a_sensor_that_was_off_for_long_still_tries(world):
+    world.open()
+    world.buyer.buy(3)
+    world.now += 30 * 86400
+    world.channels.tend(world.now)
+    assert world.chain.held(world.pay_to) == 9
+
+
+def test_closing_again_and_again_sends_once(world):
+    world.open()
+    sent, honest = [], world.chain.pass_on
+    world.channels.pass_on = lambda raw, txid: sent.append(txid) or honest(raw, txid)
+    for _ in range(50):
+        world.post(world.url, "/v3/channel/close", signed(world, "close"))
+    for thread in threading.enumerate():
+        if thread is not threading.current_thread() and thread.name.startswith("Thread"):
+            thread.join(2)
+    assert len(sent) == 1
+
+
+def test_the_end_of_a_channel_in_the_books(world):
+    world.open()
+    world.buyer.buy(3)
+    world.now += 86400 - 3 * 3600
+    world.channels.tend(world.now)
+    row = world.channels._row(world.buyer.now["terms"]["id"])
+    world.chain.blocks.add(transactions.txid(bytes.fromhex(row["closing"])))
+    world.now += 700
+    world.channels.tend(world.now)
+    assert world.channels._row(row["id"])["settled"] == world.now
+
+
+def test_a_full_sensor_says_so_before_the_deposit(world, monkeypatch):
+    monkeypatch.setattr(channel, "MOST_OPEN", 0)
+    with pytest.raises(Refused, match="Too many open channels"):
+        world.open()
+    assert world.on_chain() == 1
+
+
+def test_strangers_do_not_use_up_the_limit(tmp_path):
+    world = World(tmp_path)
+    world.settings = {**SETTINGS, "only_buyers": [world.buyer.key.public]}
+    world.restart()
+    for n in range(300):
+        assert world.shop.post("/v3/channel/terms", channel.ask(Key.new(), world.sensor.public, world.now) if n < 20 else {}, world.now, f"c{n}")[0] == 400
+    world.open()
+
+
+def test_small_coins_are_left_alone(world):
+    for _ in range(60):
+        world.chain.give(world.buyer.address, 1)
+    assert world.open(1000)["deposit"] > 950
+
+
+def test_a_closing_payment_pays_for_no_order(world):
+    """Else 30 readings bought by channel would also pay for an exact-sum order of that sum."""
+    world.open()
+    world.buyer.buy(30)
+    world.buyer.close()
+    raw = next(raw for raw in world.chain.known.values() if payments.outputs(raw)[0][1] == payments.pay_script(world.pay_to))
+    assert payments.outputs(raw)[0][0] == 90 and payments.plain_sums(raw, world.pay_to) == set()
+    plain = transactions.spend_all(Key.new(), [("ab" * 32, 0, 500)], [(90, payments.pay_script(world.pay_to))])
+    assert payments.plain_sums(plain, world.pay_to) == {90}
+
+
+def test_a_sensor_without_channel_settings_ends_the_open_ones(tmp_path):
+    from sensora_core.__main__ import Sensor
+    (tmp_path / "s").mkdir()
+    key, owner, now = Key.load_or_create(tmp_path / "s" / "sensor.key"), Key.new(), int(time.time())
+    (tmp_path / "owner.json").write_text(json.dumps(documents.owner_statement(owner, key.public, now)))
+    settings = {"owner_statement": str(tmp_path / "owner.json"), "prefix": "2001:db8::/64", "port": 0, "every_seconds": 300, "source": {"simulated": True}}
+
+    def start(**more):
+        (tmp_path / "c.json").write_text(json.dumps({**settings, **more}))
+        sensor = Sensor(tmp_path / "c.json", tmp_path / "s", "127.0.0.1")
+        sensor.web.server_close()
+        return sensor.shop.channels
+    assert start() is None
+    assert start(channel={"price_sats_per_reading": 1, "only_buyers": "anyone"}).only == "anyone"
+    assert start().only == []  # nobody new, and `tend` goes on
+    with pytest.raises(ValueError, match="same as"):
+        start(channel={"price_sats_per_reading": 1, "only_buyers": "anyone"}, price_sats_per_reading=2)
 
 
 def test_nothing_is_open_unless_the_settings_say_so(world):
@@ -473,7 +630,7 @@ def test_two_buyers_at_once(world):
 def test_every_closing_payment_is_smaller_than_its_fee_counts(world):
     world.open()
     world.buyer.buy(3)
-    raw = bytes.fromhex(world.buyer._ask("close")["raw"])
+    raw = world.buyer._closing(world.buyer._ask("close"))
     assert len(raw) <= channel.CLOSING_SIZE >= len(bytes.fromhex(world.buyer.now["refund"]))
 
 

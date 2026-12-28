@@ -2,6 +2,7 @@
 import argparse
 import getpass
 import json
+import sqlite3
 import sys
 import threading
 import time
@@ -63,11 +64,18 @@ class Sensor:
         self.place = f"[{advert['address']}]:{config['port']}"
 
     def _channels(self, folder: Path, advert: dict) -> channel.Channels | None:
-        """Payment channels are apart from selling: a sensor can have one without the other."""
-        if not self.config.get("channel"):
+        """Payment channels are apart from selling: a sensor can have one without the other. When the settings have none any
+        more, the open ones still go on to their end."""
+        settings, file = self.config.get("channel"), folder / "channels.db"
+        if settings is None and not file.exists():
             return None
+        price = self.config.get("price_sats_per_reading")
+        if settings is None:
+            settings = {"price_sats_per_reading": 1, "only_buyers": []}
+        elif isinstance(settings, dict) and price is not None and settings.get("price_sats_per_reading") != price:
+            raise ValueError("the channel's price must be the same as price_sats_per_reading")
         return channel.Channels(self.key, Key.load_or_create(folder / "channel.key"), self.store, documents.check_owners(self.owners)["pay_to"],
-                                advert["address"], self.config["channel"], str(folder / "channels.db"))
+                                advert["address"], settings, str(file))
 
     def _tend(self) -> None:
         while True:
@@ -131,7 +139,7 @@ def serve(configs: Path, data: Path) -> None:
         try:
             Sensor(file, data / file.stem, book=book).start()
             started += 1
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             print(f"{file.stem} not started: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
     if not started:
         sys.exit("No sensor could start.")

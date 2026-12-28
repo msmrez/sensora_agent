@@ -57,29 +57,31 @@ class ChannelBuyer:
         """On disk before anything is sent, so a crash never forgets a signature or a refund."""
         self.now = {**(self.now or {}), **changes}
         fresh = self.file.with_suffix(".new")
-        with open(os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
-            file.write(json.dumps(self.now, indent=1))
-            file.flush()
-            os.fsync(file.fileno())
+        _write(fresh, json.dumps(self.now, indent=1))
         os.replace(fresh, self.file)
-        folder = os.open(self.folder, os.O_RDONLY)
-        os.fsync(folder)
-        os.close(folder)
+        if os.name != "nt":  # Windows has no such step for folders
+            folder = os.open(self.folder, os.O_RDONLY)
+            os.fsync(folder)
+            os.close(folder)
 
     def _time(self) -> int:
         return int(self.clock())
 
     def _money(self) -> list[tuple[str, int, int]]:
-        """This program's own coins, each read from its transaction, so a service can't misstate one."""
-        mine, script = [], payments.pay_script(self.address)
+        """This program's own coins, each read from its transaction, so a service can't misstate one. A coin that costs more to
+        spend than it is worth is left alone."""
+        mine, script, worth = [], payments.pay_script(self.address), transactions.fee(COIN, FEE_PER_KB)
         for txid, place in self.coins(self.address):
             try:
-                outs = payments.outputs(self.look_up(txid)[0] or b"")
+                raw = self.look_up(txid)[0]
+                if raw is None:
+                    raise OSError("money has arrived here, but it can't be read yet. Don't send more; try again in a minute")
+                outs = payments.outputs(raw)
             except payments.Unreachable:
                 raise OSError("a payment to this address could not be looked up; try again soon") from None
             except IndexError:
                 continue
-            if place < len(outs) and outs[place][1] == script and outs[place][0] > 0:
+            if place < len(outs) and outs[place][1] == script and outs[place][0] > worth:
                 mine.append((txid, place, outs[place][0]))
         return mine
 
@@ -91,7 +93,7 @@ class ChannelBuyer:
             return self._start()  # it stopped halfway: the same deposit once more, never a second one
         if self.now and self.now["state"] == OPEN:
             raise Refused("there is an open channel; close it first")
-        payments.pay_script(back_to)
+        _address(back_to)
         if back_to == self.address:
             raise Refused("name an address of your own wallet, not this program's")
         advert = self.check(url)
@@ -121,12 +123,15 @@ class ChannelBuyer:
 
     def _start(self) -> dict:
         raw = bytes.fromhex(self.now["raw"])
-        sent = self.pass_on(raw, transactions.txid(raw))
-        if sent == broadcast.REFUSED:
-            self._put_away()  # kept, in case that answer was wrong
-            raise Refused("the network turned the deposit down, so no channel was opened. The money is still at this program's address")
+        if self.pass_on(raw, transactions.txid(raw)) == broadcast.REFUSED:
+            # Services also turn down one that they took before, so what counts is whether the money is still here.
+            if transactions.spent(raw) <= set(self.coins(self.address)):
+                self._put_away()
+                raise Refused("the network turned the deposit down, so no channel was opened. The money is still at this program's address. "
+                              "If a later look shows that it went out after all, `refund` brings it back")
+            raise Refused("the network doesn't show the deposit yet. Run the same command again in a minute")
         self.post(self.now["url"], "/v3/channel/start", {"terms": self.now["terms"], "deposit": self.now["deposit"], "raw": self.now["raw"],
-                                                         "signature": self.now["first"]})
+                                                         "payment": self.now["first"]})
         self._save(state=OPEN)
         return self.status()
 
@@ -160,7 +165,10 @@ class ChannelBuyer:
             raise Refused("the deposit is used up; close the channel")
         if count < 1:
             raise Refused("ask for 1 reading or more")
-        there = self._ask("look", after=after).get("readings")
+        answer = self._ask("look", after=after)
+        if answer.get("state") != OPEN:
+            raise Refused("the sensor has closed this channel. Run `close` to finish it here too")
+        there = answer.get("readings")
         count = min(count, left, channel.MOST_READINGS, there if type(there) is int else 0)
         if count < 1:
             return []
@@ -175,7 +183,7 @@ class ChannelBuyer:
         found = channel.open_batch(self.key, self._ask("buy", **wanted), now["terms"], wanted["after"], wanted["count"], wanted["paid"])
         folder = self.folder / f"readings-{now['terms']['id']}"
         folder.mkdir(exist_ok=True)
-        (folder / f"{wanted['paid']:012}.json").write_text(json.dumps(found, ensure_ascii=False))
+        _write(folder / f"{wanted['paid']:012}.json", json.dumps(found, ensure_ascii=False))
         self._save(paid=wanted["paid"], after=found[-1]["reading"]["time"], got=now["got"] + len(found), pending=None)
         return [entry["reading"] for entry in found]
 
@@ -184,8 +192,7 @@ class ChannelBuyer:
         terms, deposit = now["terms"], now["deposit"]
         if not now["closing"]:
             answer = self._ask("close")
-            self._check_closing(answer)
-            self._save(closing=answer["raw"], final=answer["paid"])
+            self._save(closing=self._closing(answer).hex(), final=answer["paid"])
         raw = bytes.fromhex(self.now["closing"])
         if self.pass_on(raw, transactions.txid(raw)) != broadcast.SENT:  # the sensor sends it too
             raise Refused("the closing payment is signed, but not seen on the network yet; run close again in a minute")
@@ -196,31 +203,44 @@ class ChannelBuyer:
         return done
 
     @documents.reads_strangers
-    def _check_closing(self, answer: dict) -> None:
-        terms, deposit, paid = self.now["terms"], self.now["deposit"], answer["paid"]
+    def _closing(self, answer: dict) -> bytes:
+        """The closing payment, put together here from both signatures. So nothing but what this buyer signed can come out."""
+        terms, deposit, paid, (mine, theirs) = self.now["terms"], self.now["deposit"], answer["paid"], answer["signatures"]
         final = channel.closing(terms, deposit, paid)
-        if paid > max(self.now["paid"], (self.now["pending"] or {"paid": 0})["paid"]) or payments.outputs(bytes.fromhex(answer["raw"])) != final.outputs:
+        if paid > max(self.now["paid"], (self.now["pending"] or {"paid": 0})["paid"]) or not final.signed_by(self.key.public, mine) \
+                or not final.signed_by(terms["channel_key"], theirs):
             raise Refused("the sensor closed with something else than what you signed")
+        return final.raw([transactions.unlock_both(mine, theirs)])
 
     def refund(self) -> dict:
-        """For when the sensor is gone. It needs nobody else."""
-        if self.now is None:
+        """For when the sensor is gone. It needs nobody else. It also tries deposits that were put away without an end."""
+        kept = [json.loads(file.read_text()) for file in sorted(self.folder.glob("channel-*.json"))]
+        found = ([self.now] if self.now else []) + [one for one in kept if one["state"] != ENDED]
+        if not found:
             raise Refused("there is no channel")
-        until, raw = self.now["terms"]["until"] + REFUND_WAIT, bytes.fromhex(self.now["refund"])
-        if self._time() < until:
-            raise Refused(f"the refund counts from {time.strftime('%Y-%m-%d %H:%M', time.gmtime(until))} UTC on. Until then, `close` is the way")
-        if self.pass_on(raw, transactions.txid(raw)) != broadcast.SENT:
-            raise Refused("the network did not take the refund. Either it is too early, or the sensor closed the channel already: "
-                          f"look for a payment to {self.now['deposit']['back_to']}")
-        done = {"transaction": transactions.txid(raw), "back_to_you": payments.outputs(raw)[0][0], "at": self.now["deposit"]["back_to"]}
-        self._save(state=ENDED)
-        self._put_away()
-        return done
+        late = [one for one in found if self._time() >= one["terms"]["until"] + REFUND_WAIT]
+        if not late:
+            first = min(one["terms"]["until"] for one in found) + REFUND_WAIT
+            raise Refused(f"the refund counts from {time.strftime('%Y-%m-%d %H:%M', time.gmtime(first))} UTC on. Until then, `close` is the way")
+        for one in late:
+            raw = bytes.fromhex(one["refund"])
+            said = self.pass_on(raw, transactions.txid(raw))
+            if said == broadcast.UNSURE:
+                raise OSError("the network did not say whether it took the refund")
+            if self.now and one["terms"]["id"] == self.now["terms"]["id"]:  # either way this folder is free for a new channel
+                self._save(state=ENDED if said == broadcast.SENT else self.now["state"])
+                self._put_away()
+            elif said == broadcast.SENT:
+                _write(self.folder / f"channel-{one['terms']['id']}.json", json.dumps({**one, "state": ENDED}, indent=1))
+            if said == broadcast.SENT:
+                return {"transaction": transactions.txid(raw), "back_to_you": payments.outputs(raw)[0][0], "at": one["deposit"]["back_to"]}
+        raise Refused("the network did not take the refund. Most likely the sensor closed the channel already: look for a payment to "
+                      f"{late[0]['deposit']['back_to']}. If there is none, run `refund` again later")
 
     def take_out(self, address: str) -> dict:
         if self.now and self.now["state"] == PREPARED:
             raise Refused("this money is on its way into a channel; run `open` again to go on")
-        script, coins = payments.pay_script(address), self._money()
+        script, coins = _address(address), self._money()
         sats = sum(coin[2] for coin in coins) - transactions.fee(10 + len(coins) * COIN + 34, FEE_PER_KB)
         if not coins or sats < 1:
             raise Refused("there is no money here")
@@ -246,16 +266,57 @@ def _is(host: str | None, address: str) -> bool:
         return False
 
 
+def _address(text: str) -> bytes:
+    try:
+        return payments.pay_script(text)
+    except ValueError:
+        raise Refused(f"{text} is not a BSV address") from None
+
+
+def _write(path: Path, text: str) -> None:
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+
+
 def _alone(folder: Path):
     """Two of these at once could sign two different payments."""
-    import fcntl
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     handle = open(folder / "in-use", "w")
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         sys.exit("This program is already running with that folder.")
     return handle
+
+
+def _buy(mine: ChannelBuyer, count: int, since: int, follow: bool) -> None:
+    had = mine.now["got"] if mine.now else 0
+    try:
+        while (left := count - (mine.now["got"] if mine.now else 0) + had) > 0:
+            try:
+                found = mine.buy(left, since)
+            except OSError as error:
+                if not follow:
+                    raise
+                print(f"{error}; trying again", file=sys.stderr, flush=True)
+                found = []
+            for item in found:
+                print(json.dumps(item, ensure_ascii=False), flush=True)
+            if not found and not follow:
+                break
+            if not found:
+                time.sleep(20)
+    finally:
+        got = (mine.now["got"] if mine.now else 0) - had
+        print(f"{got} of {count} readings bought.", file=sys.stderr)
+    print(json.dumps(mine.status(), indent=2), file=sys.stderr)
 
 
 def _run(args) -> None:
@@ -267,17 +328,7 @@ def _run(args) -> None:
         return print(mine.address)
     if args.command == "buy":
         from .__main__ import _when
-        since, left = _when(args.since) if args.since else 0, args.count
-        while left > 0:
-            found = mine.buy(left, since)
-            for item in found:
-                print(json.dumps(item, ensure_ascii=False), flush=True)
-            left -= len(found)
-            if not found and not args.follow:
-                break
-            if left and not found:
-                time.sleep(20)
-        return print(json.dumps(mine.status(), indent=2), file=sys.stderr)
+        return _buy(mine, args.count, _when(args.since) if args.since else 0, args.follow)
     acts = {"open": lambda: mine.open(args.url, args.back_to, args.most_per_reading, args.most_deposit, args.simulated),
             "close": mine.close, "refund": mine.refund, "status": mine.status, "take-out": lambda: mine.take_out(args.address)}
     print(json.dumps(acts[args.command](), indent=2))
@@ -303,10 +354,12 @@ def main() -> None:
     args = parser.parse_args()
     try:
         _run(args)
-    except Refused as reason:
+    except KeyboardInterrupt:
+        sys.exit("Stopped. Nothing is lost; go on whenever you like.")
+    except ValueError as reason:
         sys.exit(f"Stopped: {reason}")
     except OSError as error:
-        sys.exit(f"The sensor or the network could not be reached: {error}. Nothing is lost; run the same command again.")
+        sys.exit(f"It did not work this time: {error}. Nothing is lost; run `status`, then go on.")
 
 
 if __name__ == "__main__":

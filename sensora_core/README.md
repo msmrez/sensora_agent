@@ -51,13 +51,13 @@ On the sensor, in its settings. Without this part it opens no channels, and othe
 "channel": {"price_sats_per_reading": 1, "only_buyers": ["PUBLIC_KEY"]}
 ```
 
-`"only_buyers": "anyone"` lets everyone in. The rest has defaults: `least_sats` 200 and `most_sats` 100000 for a deposit, `lasts_seconds` 86400, `close_early_seconds` 10800, `wait_for_block_over_sats` 10000 and `fee_per_kb` 100.
+`"only_buyers": "anyone"` lets everyone in. The rest has defaults: `least_sats` 200 and `most_sats` 100000 for a deposit, `lasts_seconds` 86400, `close_early_seconds` 10800, `wait_for_block_over_sats` 10000 and `fee_per_kb` 100. A misspelt or impossible setting keeps the sensor from starting. Take the part out, and nobody new gets in while the open channels go on to their end.
 
 - **Before any money moves**, the sensor signs a refund of the whole deposit. If the sensor disappears, `refund` brings it back about two hours after the channel's end.
 - **For each batch** the buyer signs a new closing payment, and the sensor answers with the readings, sealed for this buyer. At most one paid batch can go missing, so keep batches small with a sensor you don't know.
 - **The updates never go to a miner.** Newer node software (Teranode) refuses a transaction whose lock time has not passed, so nothing here relies on nodes holding one or replacing one by its sequence number.
-- **The sensor closes by itself** three hours before the refund can be used. A sensor that is off at that time loses what it earned in the channel.
-- **The deposit is proved with SPV** (`spv.py`): the sensor gets the Merkle proof itself, checks it against the block's header and checks the work in that header. Up to `wait_for_block_over_sats` it sells before that.
+- **The sensor closes by itself** three hours before the refund can be used, and hands the closing payment to two services at the same time. A sensor that is off at that time loses what it earned in the channel.
+- **The deposit is proved with SPV** (`spv.py`): the sensor gets the Merkle proof itself, checks it against the block's header and checks the work in that header. Up to `wait_for_block_over_sats` in each channel it sells before that, which is what a deposit that is spent twice could cost the owner.
 - **Nothing in between.** A buyer connects to the address that was made from the sensor's key. Don't let a gateway, proxy or hosted wallet pass on, open or pay a channel for someone.
 - Keep the buyer's folder. With `money.key` and `channel.json` gone, so is the money of an open channel.
 

@@ -1,8 +1,8 @@
 """Hands a transaction that somebody signed to the BSV network. It can pass one on or not; it can't change one, and holds no key."""
 import json
+import queue
 import re
-import urllib.error
-import urllib.request
+import threading
 
 from . import payments
 
@@ -14,15 +14,11 @@ SENT, REFUSED, UNSURE = "sent", "refused", "unsure"
 
 
 def _post(url: str, body: dict) -> tuple[int, dict]:
-    asked = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json", "User-Agent": "sensora"})
+    status, text = payments.talk(url, body)
     try:
-        with urllib.request.urlopen(asked, timeout=15) as answer:
-            return answer.status, json.loads(answer.read(100_000))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read(100_000))
-        except ValueError:
-            return error.code, {}
+        return status, json.loads(text)
+    except ValueError:
+        return status, {}
 
 
 def _vote(url: str, txid: str, status: int, answer) -> str | None:
@@ -41,19 +37,26 @@ def _vote(url: str, txid: str, status: int, answer) -> str | None:
 
 def pass_on(raw: bytes, txid: str, post=_post, look_up=payments.look_up) -> str:
     """Hands a signed transaction to the network. "sent" once a service has it, "refused" when every one that serves us turned
-    it down and nobody has it, and "unsure" otherwise."""
-    votes = []
-    for url, name in ((BITAILS, "raw"), (ARC, "rawTx")):
+    it down and nobody has it, and "unsure" otherwise. Every service is given it at the same time, so one that lies or hangs
+    can't keep it from the others."""
+    votes, services = queue.Queue(), ((BITAILS, "raw"), (ARC, "rawTx"))
+
+    def give(url: str, name: str) -> None:
         try:
-            votes.append(_vote(url, txid, *post(url, {name: raw.hex()})))
+            votes.put(_vote(url, txid, *post(url, {name: raw.hex()})))
         except Exception:  # whatever went wrong here, the payment may be on its way
-            votes.append(UNSURE)
-        if votes[-1] == SENT:
+            votes.put(UNSURE)
+    for service in services:
+        threading.Thread(target=give, args=service, daemon=True).start()
+    said = []
+    for _ in services:
+        said.append(votes.get())
+        if said[-1] == SENT:
             return SENT
     try:
         if look_up(txid)[0] is not None:
             return SENT
     except Exception:
         return UNSURE
-    votes = [vote for vote in votes if vote]
-    return REFUSED if votes and all(vote == REFUSED for vote in votes) else UNSURE
+    said = [vote for vote in said if vote]
+    return REFUSED if said and all(vote == REFUSED for vote in said) else UNSURE
