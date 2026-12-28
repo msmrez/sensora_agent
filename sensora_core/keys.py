@@ -67,6 +67,8 @@ class Key:
         key = cls.new()
         with os.fdopen(handle, "w") as file:
             file.write(f"{key._private.private_numbers().private_value:064x}\n")
+            file.flush()
+            os.fsync(file.fileno())  # an address must not be used while its key could still be lost in a power cut
         return key
 
     def sign(self, kind: str, doc: dict) -> str:
