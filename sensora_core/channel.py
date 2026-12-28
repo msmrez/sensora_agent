@@ -315,7 +315,10 @@ class Channels:
             row = self._row(channel)
             if row["settled"] or now < row["tried"] + (LOOK_AGAIN if row["state"] == CLOSED else SEND_AGAIN):
                 return broadcast.UNSURE  # just done: nobody can have it sent again and again
-            self._set(channel, tried=now)
+            try:
+                self._set(channel, tried=now)
+            except sqlite3.Error as error:  # a full disk must not keep the owner from being paid
+                print(f"channel {channel[:8]}: {error}", file=sys.stderr, flush=True)
         said = self._send(bytes.fromhex(row["closing"]))
         if said == broadcast.SENT:
             with self.lock:

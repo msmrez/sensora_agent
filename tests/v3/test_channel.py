@@ -229,7 +229,13 @@ def test_a_lost_answer_costs_nothing(world, step):
         world.lose.add(step)
         with pytest.raises(OSError):
             world.buyer.close()
-    world.program().close()
+    if step == "buy":  # `close` first collects what was paid
+        world.lose.add(step)
+        with pytest.raises(OSError):
+            world.buyer.buy(2)
+        first += [None] * 2
+    last = world.program()
+    assert last.close()["readings"] == len(first)
     assert world.chain.held(world.pay_to) == len(first) * PRICE and world.on_chain() == 3
 
 
@@ -510,6 +516,42 @@ def test_a_full_disk_at_the_end(world):
     world.channels.db.execute("PRAGMA query_only = ON")
     world.channels.tend(world.now)
     assert world.chain.held(world.pay_to) == 9
+
+
+def test_a_disk_that_fills_up_after_a_failed_send(world):
+    world.open()
+    world.buyer.buy(3)
+    world.now, world.chain.down = world.now + 86400 - 3 * 3600, True
+    world.channels.tend(world.now)
+    world.chain.down, world.now = False, world.now + 120
+    world.channels.db.execute("PRAGMA query_only = ON")
+    world.channels.tend(world.now)
+    assert world.chain.held(world.pay_to) == 9
+
+
+def test_one_unsure_refund_does_not_hold_up_another(world):
+    world.open()
+    kept = {**world.buyer.now, "terms": {**world.buyer.now["terms"], "id": "0" * 32}, "refund": "00" * 60}
+    (world.folder / "buyer" / f"channel-{'0' * 32}.json").write_text(json.dumps(kept))
+    world.buyer._put_away()
+    world.now += 86400 + 7201
+    honest = world.chain.pass_on
+    world.buyer.pass_on = lambda raw, txid: broadcast.UNSURE if raw == bytes(60) else honest(raw, txid)
+    assert world.buyer.refund()["back_to_you"] > 900
+
+
+def test_old_terms_send_no_deposit(world):
+    world.chain.give(world.buyer.address, 1000)
+    honest, world.buyer.pass_on = world.buyer.pass_on, lambda raw, txid: broadcast.UNSURE
+    world.chain.down = False
+    world.channels.pass_on = world.buyer.pass_on
+    with pytest.raises(Refused, match="402"):
+        world.buyer.open(world.url, world.home, 5, 5000)
+    world.now += 86400
+    world.buyer.pass_on = honest
+    with pytest.raises(Refused, match="ran out before the deposit went out"):
+        world.buyer.open(world.url, world.home, 5, 5000)
+    assert world.on_chain() == 1 and world.buyer.now is None
 
 
 def test_a_sensor_that_was_off_for_long_still_tries(world):

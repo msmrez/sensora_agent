@@ -123,6 +123,9 @@ class ChannelBuyer:
 
     def _start(self) -> dict:
         raw = bytes.fromhex(self.now["raw"])
+        if self._time() >= self.now["terms"]["close_before"] and transactions.spent(raw) <= set(self.coins(self.address)):
+            self._put_away()
+            raise Refused("the sensor's terms ran out before the deposit went out. The money is still here; run `open` again")
         if self.pass_on(raw, transactions.txid(raw)) == broadcast.REFUSED:
             # Services also turn down one that they took before, so what counts is whether the money is still here.
             if transactions.spent(raw) <= set(self.coins(self.address)):
@@ -190,6 +193,12 @@ class ChannelBuyer:
     def close(self) -> dict:
         now = self._open()
         terms, deposit = now["terms"], now["deposit"]
+        if now["pending"] and not now["closing"]:  # paid already, so get those readings first
+            try:
+                self._collect()
+            except (OSError, Refused) as reason:
+                print(f"The last batch could not be collected: {reason}", file=sys.stderr)
+            now = self.now
         if not now["closing"]:
             answer = self._ask("close")
             self._save(closing=self._closing(answer).hex(), final=answer["paid"])
@@ -222,11 +231,13 @@ class ChannelBuyer:
         if not late:
             first = min(one["terms"]["until"] for one in found) + REFUND_WAIT
             raise Refused(f"the refund counts from {time.strftime('%Y-%m-%d %H:%M', time.gmtime(first))} UTC on. Until then, `close` is the way")
+        unsure = False
         for one in late:
             raw = bytes.fromhex(one["refund"])
             said = self.pass_on(raw, transactions.txid(raw))
             if said == broadcast.UNSURE:
-                raise OSError("the network did not say whether it took the refund")
+                unsure = True  # the others may still go through
+                continue
             if self.now and one["terms"]["id"] == self.now["terms"]["id"]:  # either way this folder is free for a new channel
                 self._save(state=ENDED if said == broadcast.SENT else self.now["state"])
                 self._put_away()
@@ -234,6 +245,8 @@ class ChannelBuyer:
                 _write(self.folder / f"channel-{one['terms']['id']}.json", json.dumps({**one, "state": ENDED}, indent=1))
             if said == broadcast.SENT:
                 return {"transaction": transactions.txid(raw), "back_to_you": payments.outputs(raw)[0][0], "at": one["deposit"]["back_to"]}
+        if unsure:
+            raise OSError("the network did not say whether it took the refund")
         raise Refused("the network did not take the refund. Most likely the sensor closed the channel already: look for a payment to "
                       f"{late[0]['deposit']['back_to']}. If there is none, run `refund` again later")
 
