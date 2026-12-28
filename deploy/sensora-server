@@ -34,6 +34,7 @@ install_() {
     id sensora >/dev/null 2>&1 || do_ useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin sensora
     do_ install -d -m 0755 "$CODE" "$CODE/sensora_core" "$CONFIG"
     do_ install -d -m 0711 "$DATA"
+    do_ install -d -m 0700 -o sensora -g sensora "$DATA/_payments"
     do_ install -m 0644 "$HERE"/../sensora_core/*.py "$CODE/sensora_core/"
     do_ install -m 0755 "$HERE/sensora-addresses" "$CODE/"
     do_ install -m 0644 "$HERE"/sensora-v3*.service "$HERE/sensora-v3-addresses.timer" "$UNITS/"

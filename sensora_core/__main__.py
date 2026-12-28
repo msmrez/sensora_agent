@@ -131,12 +131,15 @@ def serve(configs: Path, data: Path) -> None:
     """Every sensor NAME.json in one folder, in one process: each with its own key, address and record in data/NAME."""
     started = 0
     data.mkdir(parents=True, exist_ok=True)
-    book = exact.Book(str(data / "amounts.db"))  # one for all: they may be paid at the same address
-    book.watch()
+    book = None
     for file in sorted(configs.glob("*.json")):
         if file.name.endswith(".owner.json"):
             continue
         try:
+            if book is None and json.loads(file.read_text()).get("price_sats_per_reading") is not None:
+                (data / "_payments").mkdir(exist_ok=True)  # `install` makes it on a server, where this program can't
+                book = exact.Book(str(data / "_payments" / "amounts.db"))  # one for all: they may be paid at the same address
+                book.watch()
             Sensor(file, data / file.stem, book=book).start()
             started += 1
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
