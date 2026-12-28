@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import address, buyer, documents, exact, proof, recorder, selling, server, sources
+from . import address, buyer, channel, documents, exact, proof, recorder, selling, server, sources
 from .keys import Key, public_der
 from .store import Store
 
@@ -58,9 +58,24 @@ class Sensor:
         now = int(time.time())
         advert = self._advert(now)
         documents.check_advert(advert, now)
-        self.shop, self.indexers, self.announced = server.Shop(self.key, self.store, advert, seller), config.get("indexers", []), 0
+        self.shop, self.indexers, self.announced = server.Shop(self.key, self.store, advert, seller, self._channels(folder, advert)), config.get("indexers", []), 0
         self.web = server.make_server(host or advert["address"], config["port"], self.shop)
         self.place = f"[{advert['address']}]:{config['port']}"
+
+    def _channels(self, folder: Path, advert: dict) -> channel.Channels | None:
+        """Payment channels are apart from selling: a sensor can have one without the other."""
+        if not self.config.get("channel"):
+            return None
+        return channel.Channels(self.key, Key.load_or_create(folder / "channel.key"), self.store, documents.check_owners(self.owners)["pay_to"],
+                                advert["address"], self.config["channel"], str(folder / "channels.db"))
+
+    def _tend(self) -> None:
+        while True:
+            try:
+                self.shop.channels.tend(int(time.time()))
+            except Exception as error:
+                print(f"{self.place}: channels: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+            time.sleep(60)
 
     def _advert(self, now: int) -> dict:
         return documents.advert(self.key, self.owners, self.config["prefix"], self.modifier, self.config["port"], [self.service],
@@ -99,6 +114,8 @@ class Sensor:
     def start(self) -> None:
         threading.Thread(target=self.web.serve_forever, daemon=True).start()
         threading.Thread(target=self._loop, daemon=True).start()
+        if self.shop.channels:
+            threading.Thread(target=self._tend, daemon=True).start()
         print(f"Answering at {self.place}", flush=True)
 
 

@@ -31,6 +31,38 @@ The payment is one BSV transaction with two outputs: the price to the address, a
 - A payment over 1,000,000 satoshis (`wait_for_block_over_sats`) must be in a block before the sensor delivers.
 - Selling is off until the settings name `price_sats_per_reading`.
 
+## Buying through a payment channel
+
+For a buyer that keeps buying: two transactions on the blockchain, one to open and one to close, however many readings are bought in between. The two programs talk straight to each other at the sensor's IPv6 address.
+
+On the buyer's own computer, which needs IPv6:
+
+```
+python -m sensora_core.channel_buyer key              # for a sensor that sells to invited buyers only
+python -m sensora_core.channel_buyer address          # send a little BSV there, from any wallet. It is the most you can lose
+python -m sensora_core.channel_buyer open http://[ADDRESS]:8291 --back-to YOUR_WALLET --most-per-reading 2 --most-deposit 5000
+python -m sensora_core.channel_buyer buy --count 12 --since 2027-01-30
+python -m sensora_core.channel_buyer close            # what is left goes to YOUR_WALLET
+```
+
+On the sensor, in its settings. Without this part it opens no channels, and other selling is not touched by it:
+
+```
+"channel": {"price_sats_per_reading": 1, "only_buyers": ["PUBLIC_KEY"]}
+```
+
+`"only_buyers": "anyone"` lets everyone in. The rest has defaults: `least_sats` 200 and `most_sats` 100000 for a deposit, `lasts_seconds` 86400, `close_early_seconds` 10800, `wait_for_block_over_sats` 10000 and `fee_per_kb` 100.
+
+- **Before any money moves**, the sensor signs a refund of the whole deposit. If the sensor disappears, `refund` brings it back about two hours after the channel's end.
+- **For each batch** the buyer signs a new closing payment, and the sensor answers with the readings, sealed for this buyer. At most one paid batch can go missing, so keep batches small with a sensor you don't know.
+- **The updates never go to a miner.** Newer node software (Teranode) refuses a transaction whose lock time has not passed, so nothing here relies on nodes holding one or replacing one by its sequence number.
+- **The sensor closes by itself** three hours before the refund can be used. A sensor that is off at that time loses what it earned in the channel.
+- **The deposit is proved with SPV** (`spv.py`): the sensor gets the Merkle proof itself, checks it against the block's header and checks the work in that header. Up to `wait_for_block_over_sats` it sells before that.
+- **Nothing in between.** A buyer connects to the address that was made from the sensor's key. Don't let a gateway, proxy or hosted wallet pass on, open or pay a channel for someone.
+- Keep the buyer's folder. With `money.key` and `channel.json` gone, so is the money of an open channel.
+
+Tested with made-up money only.
+
 ## Owning a sensor
 
 These run on the owner's own computer. The simplest way keeps your wallet's key out of it: `--owner-key` signs with a key made only for this, which holds no money, and `--pay-to` names an address of any wallet of yours. Keep a copy of that file, since it is what makes the sensor yours. Without `--owner-key` they ask for the wallet key, and don't show or save it.

@@ -9,6 +9,9 @@ GET /v3/hours             the signed hours of the last week and their blockchain
 Paid, when the settings name a price (see selling.py for the steps):
 POST /v3/quote     a signed order -> a signed price, where to pay and the memo
 POST /v3/readings  {"quote", "claim", "page"} -> the readings, sealed for the buyer, once the payment is found
+
+Through a payment channel, when the settings have one (see channel.py). Only on a direct connection, never through a gateway:
+POST /v3/channel/terms, refund, start, look, buy and close
 """
 import re
 import time
@@ -20,11 +23,14 @@ from .keys import Key
 from .store import Store
 
 
+CHANNEL = "/v3/channel/"
+
+
 class Shop:
     """One sensor's web side. `advert` is replaced as the sensor signs new ones."""
 
-    def __init__(self, key: Key, store: Store, advert: dict, seller: selling.Seller | None = None):
-        self.key, self.store, self.advert, self.seller = key, store, advert, seller
+    def __init__(self, key: Key, store: Store, advert: dict, seller: selling.Seller | None = None, channels=None):
+        self.key, self.store, self.advert, self.seller, self.channels = key, store, advert, seller, channels
 
     def get(self, target: str, now: int | None = None) -> tuple[int, dict]:
         now, parts = int(now or time.time()), urllib.parse.urlsplit(target)
@@ -47,11 +53,14 @@ class Shop:
 
     def post(self, target: str, body: dict, now: int | None = None, caller: str = "") -> tuple[int, dict]:
         now = int(now or time.time())
-        if target not in ("/v3/quote", "/v3/readings"):
+        by_channel = target.startswith(CHANNEL)
+        if target not in ("/v3/quote", "/v3/readings") and not by_channel:
             return 404, {"error": "Not found."}
-        if self.seller is None:
-            return 404, {"error": "This sensor sells nothing."}
+        if (self.channels if by_channel else self.seller) is None:
+            return 404, {"error": "This sensor has no payment channels." if by_channel else "This sensor sells nothing."}
         try:
+            if by_channel:
+                return 200, self.channels.post(target.removeprefix(CHANNEL), body, now, caller)
             if target == "/v3/quote":
                 quote = self.seller.quote(body, now, caller)
                 return 200, {"quote": quote, "memo": selling.memo(quote)}

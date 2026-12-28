@@ -51,6 +51,11 @@ class Store:
         return [(json.loads(item), salt) for item, salt in self._all(
             "SELECT item, salt FROM readings WHERE time >= ? AND time < ? ORDER BY time", start, start + proof.HOUR)]
 
+    def after(self, time: int, most: int) -> list[tuple[dict, str]]:
+        """The readings after a time, oldest first."""
+        return [(json.loads(item), salt) for item, salt in self._all(
+            "SELECT item, salt FROM readings WHERE time > ? ORDER BY time LIMIT ?", time, most)]
+
     def close_hours(self, sensor: Key, now: int) -> list[dict]:
         """Signs every finished hour that has readings, oldest first."""
         closed = []
