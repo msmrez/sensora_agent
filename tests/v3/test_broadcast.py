@@ -1,0 +1,35 @@
+"""What the services that take transactions can say, and what we make of it. Nothing is sent."""
+import pytest
+
+from sensora_core import broadcast, payments
+
+
+@pytest.mark.parametrize("bitails, arc, found, result", [
+    ((200, {"txid": "T"}), None, None, "sent"),
+    ((200, {"txid": "other"}), (200, {"txid": "T", "txStatus": "SEEN_ON_NETWORK"}), None, "sent"),
+    ((200, {"error": {"code": 64}}), (465, {"title": "fee too low"}), None, "refused"),
+    ((400, {"error": "missing inputs, already spent"}), (401, {}), None, "refused"),
+    ((400, {"error": "x"}), (200, {"txid": "T", "txStatus": "REJECTED"}), b"raw", "sent"),
+    ((400, {"error": "txn-already-known"}), (401, {}), None, "unsure"),
+    ((400, {"error": "x"}), (503, {}), None, "unsure"),
+    ((401, {}), (403, {}), None, "unsure"),
+    (OSError(), OSError(), None, "unsure"),
+    ((400, {"error": "x"}), (400, {}), payments.Unreachable(), "unsure"),
+    ((200, {"txid": "T"}), (200, {"txid": "T", "txStatus": "RECEIVED"}), None, "sent"),
+    (OSError(), (200, {"txid": "T", "txStatus": "RECEIVED"}), None, "unsure"),
+])
+def test_what_the_network_services_say(bitails, arc, found, result):
+    asked = []
+
+    def post(url, body):
+        asked.append(url)
+        answer = bitails if url == broadcast.BITAILS else arc
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def look_up(txid):
+        if isinstance(found, Exception):
+            raise found
+        return found, False
+    assert broadcast.pass_on(b"\1", "T", post, look_up) == result and len(asked) <= 2
