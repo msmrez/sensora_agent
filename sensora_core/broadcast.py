@@ -34,7 +34,7 @@ def _vote(url: str, txid: str, status: int, answer) -> str | None:
     state = str(answer.get("txStatus", ""))
     if answer.get("txid") == txid and status < 300 and (url == BITAILS or state in SEEN):
         return SENT
-    if re.search(r"already.{0,5}(known|in )", json.dumps(answer).lower()):
+    if re.search(r"already[^a-z]{0,5}(known|in\b)", json.dumps(answer).lower()):
         return UNSURE  # it may be there; looking it up decides
     return REFUSED if status >= 400 or state in TURNED_DOWN or answer.get("error") else UNSURE
 
@@ -46,14 +46,14 @@ def pass_on(raw: bytes, txid: str, post=_post, look_up=payments.look_up) -> str:
     for url, name in ((BITAILS, "raw"), (ARC, "rawTx")):
         try:
             votes.append(_vote(url, txid, *post(url, {name: raw.hex()})))
-        except (OSError, ValueError):
+        except Exception:  # whatever went wrong here, the payment may be on its way
             votes.append(UNSURE)
         if votes[-1] == SENT:
             return SENT
     try:
         if look_up(txid)[0] is not None:
             return SENT
-    except (payments.Unreachable, ValueError):
+    except Exception:
         return UNSURE
     votes = [vote for vote in votes if vote]
     return REFUSED if votes and all(vote == REFUSED for vote in votes) else UNSURE

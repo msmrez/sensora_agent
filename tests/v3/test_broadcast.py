@@ -33,3 +33,25 @@ def test_what_the_network_services_say(bitails, arc, found, result):
             raise found
         return found, False
     assert broadcast.pass_on(b"\1", "T", post, look_up) == result and len(asked) <= 2
+
+
+def test_known_already_in_any_spelling_is_not_a_refusal():
+    for text in ("257: txn-already-in-mempool", "Transaction already in the mempool", "txn-already-known"):
+        assert broadcast._vote(broadcast.BITAILS, "aa", 400, {"error": text}) == broadcast.UNSURE
+    assert broadcast._vote(broadcast.BITAILS, "aa", 400, {"error": "inputs already spent"}) == broadcast.REFUSED
+
+
+def test_a_strange_answer_is_unsure_and_not_a_refusal():
+    def post(url, body):
+        raise RecursionError
+    assert broadcast.pass_on(b"x", "aa", post, lambda txid: (None, False)) == broadcast.UNSURE
+
+
+def test_a_turned_around_signature_is_not_a_second_one():
+    from cryptography.hazmat.primitives.asymmetric import utils
+    from sensora_core.keys import ORDER, Key, verify
+    key, doc = Key.new(), {"a": 1}
+    good = key.sign("quote", doc)
+    r, s = utils.decode_dss_signature(bytes.fromhex(good))
+    assert verify(key.public, "quote", doc, good)
+    assert not verify(key.public, "quote", doc, utils.encode_dss_signature(r, ORDER - s).hex())

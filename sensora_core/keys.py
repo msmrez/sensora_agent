@@ -81,6 +81,9 @@ def verify(public_hex: str, kind: str, doc: dict, signature: str) -> bool:
     try:
         if not re.fullmatch(r"([0-9a-f]{2})+", signature):  # one way to write a signature too
             return False
+        r, s = utils.decode_dss_signature(bytes.fromhex(signature))
+        if s > ORDER // 2 or utils.encode_dss_signature(r, s).hex() != signature:
+            return False  # anyone can turn a signature into a second one that also fits; only the form we make counts
         _public(public_hex).verify(bytes.fromhex(signature), _message(kind, doc), _ECDSA)
         return True
     except (InvalidSignature, ValueError, TypeError):
