@@ -53,7 +53,7 @@ class Shop:
             return 404, {"error": "This sensor sells nothing."}
         try:
             if target == "/v3/quote":
-                quote = self.seller.quote(body, now)
+                quote = self.seller.quote(body, now, caller)
                 return 200, {"quote": quote, "memo": selling.memo(quote)}
             return 200, self.seller.collect(body.get("quote"), body.get("claim"), body.get("page", 0), now, caller)
         except selling.NotYet as reason:

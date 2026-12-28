@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import address, buyer, documents, proof, recorder, selling, server, sources
+from . import address, buyer, documents, exact, proof, recorder, selling, server, sources
 from .keys import Key, public_der
 from .store import Store
 
@@ -39,7 +39,7 @@ def _owners(path: str) -> list[dict]:
 class Sensor:
     """One sensor: its key, its settings, its record and its own web address."""
 
-    def __init__(self, config_file: Path, folder: Path, host: str | None = None):
+    def __init__(self, config_file: Path, folder: Path, host: str | None = None, book: exact.Book | None = None):
         self.config = config = json.loads(config_file.read_text())
         self.key, self.modifier = _state(folder)
         self.owners = _owners(config["owner_statement"])
@@ -48,8 +48,12 @@ class Sensor:
         self.service = {"kind": self.source.kind, "every_seconds": self.every, "simulated": self.source.simulated}
         price, seller = config.get("price_sats_per_reading"), None
         if price is not None:
+            if book is None:
+                book = exact.Book(str(folder / "amounts.db"))
+                book.watch()
             seller = selling.Seller(self.key, self.store, documents.check_owners(self.owners)["pay_to"], price,
-                                    unconfirmed_limit=config.get("wait_for_block_over_sats", selling.UNCONFIRMED_LIMIT))
+                                    unconfirmed_limit=config.get("wait_for_block_over_sats", selling.UNCONFIRMED_LIMIT),
+                                    book=book)
             self.service["price_sats_per_reading"] = price
         now = int(time.time())
         advert = self._advert(now)
@@ -101,11 +105,14 @@ class Sensor:
 def serve(configs: Path, data: Path) -> None:
     """Every sensor NAME.json in one folder, in one process: each with its own key, address and record in data/NAME."""
     started = 0
+    data.mkdir(parents=True, exist_ok=True)
+    book = exact.Book(str(data / "amounts.db"))  # one for all: they may be paid at the same address
+    book.watch()
     for file in sorted(configs.glob("*.json")):
         if file.name.endswith(".owner.json"):
             continue
         try:
-            Sensor(file, data / file.stem).start()
+            Sensor(file, data / file.stem, book=book).start()
             started += 1
         except (OSError, ValueError, KeyError) as error:
             print(f"{file.stem} not started: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
@@ -124,7 +131,7 @@ def ask_quote(args) -> dict:
     if any(service.get("simulated") for service in advert["services"]) and not args.simulated:
         raise documents.Refused("its readings are made up; add --simulated to buy them for a test")
     key = Key.load_or_create(args.buyer_key)
-    wanted = selling.order(key, advert["sensor_key"], _when(args.start), _when(args.end))
+    wanted = selling.order(key, advert["sensor_key"], _when(args.start), _when(args.end), args.exact)
     quote = buyer.post(args.url, "/v3/quote", wanted)["quote"]
     pay = selling.check_quote(quote, advert, wanted, args.most, int(time.time()))
     Path(args.quote_file).write_text(json.dumps(quote, indent=2))
@@ -205,7 +212,8 @@ def main() -> None:
         command.add_argument("--owner-key", metavar="FILE", help="sign with the key in this file, which holds no money, instead of a "
                                                                  "wallet's key; `own` and `accept` make it on first use")
     for command in (own, change, accept):
-        command.add_argument("--pay-to", metavar="ADDRESS", help="the BSV address to be paid at, of any wallet of the owner")
+        command.add_argument("--pay-to", metavar="ADDRESS", help="the BSV address to be paid at, of any wallet of the owner; use a new one, only "
+                                                                       "for this, and another for each computer that runs sensors")
     start = commands.add_parser("run", help="on the sensor: read, sign, record and answer")
     start.add_argument("config")
     start.add_argument("--host", help="listen here instead of on the key-based address (for trying things out)")
@@ -221,9 +229,10 @@ def main() -> None:
     ask.add_argument("end")
     ask.add_argument("--most", type=int, required=True, help="the most you would pay, in satoshis")
     ask.add_argument("--simulated", action="store_true", help="accept made-up readings, for a test")
+    ask.add_argument("--exact", action="store_true", help="ask for an exact sum, for a wallet that cannot add a memo")
     get = commands.add_parser("collect", help="as a buyer: get the readings after your own wallet has paid the quote")
     get.add_argument("url")
-    get.add_argument("txid")
+    get.add_argument("txid", nargs="?", help="leave it out when you were quoted an exact sum")
     for command in (ask, get):
         command.add_argument("--quote-file", default="quote.json")
         command.add_argument("--buyer-key", default="buyer.key", help="made on first use; it holds no money")

@@ -113,3 +113,6 @@ class Store:
 
     def sold(self, txid: str, memo: str) -> bool:
         return self._one("SELECT 1 FROM sales WHERE txid = ? AND memo = ?", txid, memo) is not None
+
+    def sale(self, memo: str) -> bool:
+        return self._one("SELECT 1 FROM sales WHERE memo = ?", memo) is not None
