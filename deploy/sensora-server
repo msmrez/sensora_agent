@@ -56,7 +56,8 @@ add() {
     [[ -n "$prefix" && -n "$interface" && "$port" =~ ^[0-9]{4,5}$ && "$port" -ge 1024 && "$port" -le 65535 ]] ||
         die "Usage: add NAME PREFIX/64 INTERFACE PORT [CONFIG.json], with a port from 1024 to 65535"
     # A service listening on every IPv6 address would clash. Adding a sensor again on its own port is fine.
-    ! ss -Hltn "sport = :$port" | grep -Eq '(\[::\]|\*):' ||
+    # Only the fourth column counts: that is where it listens. The one after it reads [::]:* for every listener.
+    ! ss -Hltn "sport = :$port" | awk '$4 ~ /^(\[::\]|\*):/ {found = 1} END {exit !found}' ||
         die "Another service already listens on port $port at every address. Pick another port."
     [ -e "/sys/class/net/$interface" ] || die "This server has no network interface called $interface."
     [ -z "$config" ] || [ -f "$config" ] || die "There is no file $config."
